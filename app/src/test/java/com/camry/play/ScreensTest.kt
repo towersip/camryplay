@@ -580,11 +580,25 @@ class ScreensTest {
             MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }.get(a)
                 .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
 
-        // 1) 左侧 Dock 6 枚入口逐一点击切换
+        // 1) 左侧 Dock 6 枚入口逐一点击切换，同时检查二级页顶栏主/副标题开启字体留白且不被垂向裁切
         val dockTargets = listOf("导航" to 3, "媒体" to 4, "显示" to 2, "设置" to 5, "诊断" to 7, "首页" to 0)
+        val titleField = MainActivity::class.java.getDeclaredField("title").apply { isAccessible = true }
+        val subField = MainActivity::class.java.getDeclaredField("subtitle").apply { isAccessible = true }
         for ((label, expectedPage) in dockTargets) {
             clickClickableAncestor(findExact(label).first())
             assertEquals("点击 Dock[$label]", expectedPage, a.page)
+            if (expectedPage != 0) {
+                val tv = titleField.get(a) as TextView
+                val sv = subField.get(a) as TextView
+                assertTrue("主标题必须保留 CJK 字体留白", tv.includeFontPadding)
+                assertTrue("副标题必须保留 CJK 字体留白", sv.includeFontPadding)
+                val titleCol = tv.parent as View
+                val head = titleCol.parent as View
+                assertTrue(
+                    "第 $expectedPage 页顶栏文字高度 ${titleCol.height} 超过可用高度 ${head.height - head.paddingTop - head.paddingBottom}",
+                    titleCol.height <= head.height - head.paddingTop - head.paddingBottom,
+                )
+            }
         }
 
         // 2) 首页快捷入口 + 返回首页（左下分屏键与返回键）

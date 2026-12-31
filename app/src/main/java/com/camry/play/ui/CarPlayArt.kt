@@ -34,9 +34,9 @@ fun gradientBox(
 }
 
 /**
- * 真实 iOS 18 CarPlay 风格流光丝带抽象壁纸（纯 Canvas 贝塞尔层叠 + 径向柔光，零图片、零高斯模糊）。
- * 黑夜：曜石黑底 + 经典苹果深蓝/靛紫/品红微光丝带；
- * 白天：珍珠钛银底 + 极浅冰丝/云霞柔和流光，高级克制不艳俗。
+ * 最新 iOS 26 / iOS 27 CarPlay（Liquid Glass）风格流光丝带抽象壁纸（纯 Canvas 贝塞尔层叠 + 径向柔光，零图片、零高斯模糊）。
+ * 黑夜：曜石黑底 + 暮光紫韵/钛金丝带；
+ * 白天：珍珠钛银底 + 极浅云霜/香槟柔和流光，高级克制不艳俗。
  */
 class CarPlayWallpaperView(ctx: Context) : View(ctx) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -48,7 +48,7 @@ class CarPlayWallpaperView(ctx: Context) : View(ctx) {
         if (w <= 0f || h <= 0f) return
         val night = Theme.c.isNight
 
-        // 1) 底层基底渐变（iOS 18 CarPlay 钛金石墨暗夜 / 暖珍珠钛银白昼，零荧光蓝）
+        // 1) 底层基底渐变（iOS 26/27 CarPlay 钛金石墨暗夜 / 暖珍珠钛银白昼，零荧光蓝）
         p.shader = LinearGradient(
             0f, 0f, w, h,
             if (night) intArrayOf(0xFF07070A.toInt(), 0xFF0E0D14.toInt(), 0xFF130F17.toInt())
@@ -58,7 +58,7 @@ class CarPlayWallpaperView(ctx: Context) : View(ctx) {
         )
         cv.drawRect(0f, 0f, w, h, p)
 
-        // 2) 柔和环境径向光晕（iOS 18 CarPlay 暮光紫韵 / 暖香槟钛金景深）
+        // 2) 柔和环境径向光晕（Liquid Glass 暮光紫韵 / 暖香槟钛金景深）
         p.shader = RadialGradient(
             w * 0.24f, h * 0.18f, w * 0.52f,
             if (night) 0x366D5BD0 else 0x26D6C7E8,
@@ -499,8 +499,8 @@ class DockHeaderView(ctx: Context) : LinearLayout(ctx) {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         val c = Theme.c
-        clock = ctx.label("", 22, c.tx, 600)
-        add(clock, WRAP, WRAP, mb = 5)
+        clock = ctx.label("", 21, c.tx, 600)
+        add(clock, WRAP, WRAP, mb = 2)
 
         val sigRow = ctx.row(5, Gravity.CENTER)
         signalIcon = object : View(ctx) {
@@ -523,8 +523,8 @@ class DockHeaderView(ctx: Context) : LinearLayout(ctx) {
             }
         }
         sigRow.add(signalIcon, 18, 11)
-        modeText = sigRow.add(ctx.label("", 14, c.tx, 600))
-        add(sigRow, WRAP, WRAP, mb = 6)
+        modeText = sigRow.add(ctx.label("", 13, c.tx, 600))
+        add(sigRow, WRAP, WRAP, mb = 5)
 
         batteryIcon = object : View(ctx) {
             private val p = Paint(Paint.ANTI_ALIAS_FLAG)

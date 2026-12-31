@@ -230,17 +230,17 @@ class MainActivity : Activity() {
         val stageFrame = FrameLayout(this)
         stageFrame.put(CarPlayWallpaperView(this), MATCH, MATCH)
 
-        // 1) 左侧 104dp 真实 iOS CarPlay 半透明垂直 Dock（时间/信号/电池 + 6 枚苹果 Squircle 应用图标 + 底部经典分屏/九宫格键）
+        // 1) 左侧 104dp 真实 iOS 26/27 CarPlay 半透明垂直 Dock（时间/信号/电池 + 6 枚苹果 Squircle 应用图标 + 底部经典分屏/九宫格键）
         val side = col(0, Gravity.CENTER_HORIZONTAL)
         side.setBackgroundColor(c.rail)
-        side.setPadding(dp(8), dp(16), dp(8), dp(16))
-        dockHeader = side.add(DockHeaderView(this), MATCH, WRAP, mb = 14)
+        side.setPadding(dp(8), dp(14), dp(8), dp(14))
+        dockHeader = side.add(DockHeaderView(this), MATCH, WRAP, mb = 10)
 
         for (i in DOCK_PAGES.indices) {
             val targetPage = DOCK_PAGES[i]
             val itemWrap = FrameLayout(this)
-            val inner = col(3, Gravity.CENTER)
-            inner.add(SquircleBadge(this, DOCK_BADGES[i]), 44, 44)
+            val inner = col(1, Gravity.CENTER)
+            inner.add(SquircleBadge(this, DOCK_BADGES[i]), 42, 42)
             val lbl = inner.add(label(DOCK_LABELS[i], 12, c.mu, 500).apply { gravity = Gravity.CENTER })
             itemWrap.put(inner, MATCH, MATCH, Gravity.CENTER)
 
@@ -248,7 +248,7 @@ class MainActivity : Activity() {
             itemWrap.put(indicator, 4, 28, Gravity.START or Gravity.CENTER_VERTICAL, ml = 2)
 
             itemWrap.setOnClickListener { show(targetPage) }
-            dockItems[i] = side.add(itemWrap, MATCH, 68, mb = 6)
+            dockItems[i] = side.add(itemWrap, MATCH, 68, mb = 5)
             dockBars[i] = indicator
             dockLabels[i] = lbl
         }
@@ -278,9 +278,9 @@ class MainActivity : Activity() {
         val hWrap = col()
         hWrap.setBackgroundColor(c.rail)
         val head = row(gravity = Gravity.CENTER_VERTICAL)
-        head.setPadding(dp(28), dp(12), dp(28), dp(12))
-        val titleCol = col(2)
-        title = titleCol.add(label("", 30, c.tx, weight = 600).apply { letterSpacing = -0.02f })
+        head.setPadding(dp(28), dp(6), dp(28), dp(6))
+        val titleCol = col(0, Gravity.CENTER_VERTICAL)
+        title = titleCol.add(label("", 28, c.tx, weight = 600).apply { letterSpacing = -0.02f })
         subtitle = titleCol.add(label("", 14, c.mu, weight = 500))
         head.add(titleCol, 0, WRAP, 1f)
         headRight = head.add(FrameLayout(this))
@@ -466,7 +466,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val DOCK_W = 104
-        const val HEAD_H = 74
+        const val HEAD_H = 78
 
         /** 左侧真实 iOS CarPlay 窄 Dock 的 6 枚 Squircle 图标入口。 */
         val DOCK_PAGES = intArrayOf(0, 3, 4, 2, 5, 7)

@@ -62,10 +62,10 @@ fun connectPage(a: MainActivity): Page {
     val idRow = a.row(18)
     val heroBadge = SquircleBadge(a, SquircleBadge.CARPLAY_IDLE)
     idRow.add(heroBadge, 80, 80)
-    val idCol = a.col(4)
-    val heroTitle = idCol.add(a.label("", 34, c.tx, 600).apply { letterSpacing = -0.02f })
-    val phoneLine = idCol.add(a.label("", 20, c.tx, 500))
-    val heroSub = idCol.add(a.label("", 15, c.mu, 400).apply { maxLines = 2 })
+    val idCol = a.col(1)
+    val heroTitle = idCol.add(a.label("", 32, c.tx, 600).apply { letterSpacing = -0.02f })
+    val phoneLine = idCol.add(a.label("", 19, c.tx, 500))
+    val heroSub = idCol.add(a.label("", 14, c.mu, 400).apply { maxLines = 2 })
     idRow.add(idCol, 0, WRAP, 1f)
     leftOverlay.add(idRow, MATCH, WRAP, mb = 18)
 
@@ -106,8 +106,8 @@ fun connectPage(a: MainActivity): Page {
 
     val trackRow = a.row(16)
     trackRow.add(SquircleBadge(a, SquircleBadge.ALBUM), 72, 72)
-    val trackCol = a.col(4)
-    val songView = trackCol.add(a.label("", 22, c.tx, 600))
+    val trackCol = a.col(1)
+    val songView = trackCol.add(a.label("", 21, c.tx, 600))
     val subSongView = trackCol.add(a.label("", 15, c.mu, 400))
     trackRow.add(trackCol, 0, WRAP, 1f)
     val eqBars = MiniEqBarsView(a)
@@ -214,7 +214,7 @@ fun connectPage(a: MainActivity): Page {
         tile.background = a.pressable(c.cardSub, 18, 1, if (highlight) c.ok else c.cardBd)
         tile.setPadding(a.dp(14), 0, a.dp(12), 0)
         tile.add(SquircleBadge(a, badgeKind), 46, 46)
-        val col = a.col(2)
+        val col = a.col(1)
         col.add(a.label(title, 18, c.tx, 600))
         col.add(a.label(sub, 13, if (highlight) c.okTx else c.mu, if (highlight) 600 else 400))
         tile.add(col, 0, WRAP, 1f)
@@ -328,12 +328,12 @@ fun connectPage(a: MainActivity): Page {
                     known -> "${seconds(s.prev[idx])}s"
                     else -> "等待"
                 }
-                val chip = a.col(2, Gravity.CENTER_VERTICAL)
+                val chip = a.col(0, Gravity.CENTER_VERTICAL)
                 chip.background = box(chipBg, a.dp(12).toFloat())
                 chip.setPadding(a.dp(12), 0, a.dp(12), 0)
                 chip.add(a.label(stages[idx], 13, chipFg, 500))
                 chip.add(a.label(valTxt, 16, chipFg, 600))
-                stageRow.add(chip, 0, 54, 1f)
+                stageRow.add(chip, 0, 58, 1f)
             }
             footerCol.add(stageRow, MATCH, WRAP)
         }

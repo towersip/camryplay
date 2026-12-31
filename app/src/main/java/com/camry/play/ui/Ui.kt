@@ -78,7 +78,7 @@ fun Context.label(text: CharSequence?, size: Int, color: Int = Theme.c.tx, weigh
         setTextSize(TypedValue.COMPLEX_UNIT_PX, dpf(size.toFloat()))
         setTextColor(color)
         typeface = weight(weight)
-        includeFontPadding = false
+        includeFontPadding = true
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
@@ -353,7 +353,7 @@ class Stepper(
 }
 
 /** 设置项左边的名字和说明：名字是短名词，说明是下面的灰色小字。 */
-fun Context.caption(title: String, sub: String): LinearLayout = col(3).apply {
+fun Context.caption(title: String, sub: String): LinearLayout = col(1).apply {
     add(label(title, 21, weight = 500))
     add(label(sub, 15, Theme.c.mu))
 }

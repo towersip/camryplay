@@ -1,7 +1,7 @@
 package com.camry.play.ui
 
 /**
- * 真实 iOS 18 CarPlay 双模式色板（深邃石墨黑夜 + 钛银珍珠白昼，搭配纯 Canvas 流光丝带壁纸，零高斯模糊）。
+ * 最新 iOS 26 / iOS 27 CarPlay（Liquid Glass）双模式色板（深邃石墨黑夜 + 钛银珍珠白昼，纯 Canvas 流光壁纸，零高斯模糊）。
  * 保留所有基础色位字段名（bg / ctl / ac / ok 等）兼容全项目弹窗与控件。
  */
 class Palette(
@@ -41,7 +41,7 @@ object Theme {
     )
 
     /**
-     * 黑夜模式：真实 iOS 18 CarPlay 曜石石墨暗黑 + 苹果霜白主按钮（告别蓝色按钮）
+     * 黑夜模式：最新 iOS 26 / iOS 27 CarPlay（Liquid Glass）曜石石墨暗黑 + 苹果霜白主按钮（告别蓝色按钮）
      * 卡片采用苹果原生深炭灰 #1C1D22 玻璃质感，主按钮/选中胶囊采用高对比霜白 #F5F5F7 + 深黑字，
      * 聚焦框采用半透明白霜玻璃，开关与在线状态采用 CarPlay 原生苹果绿 #30D158。
      */
