@@ -14,6 +14,7 @@ import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.camry.play.BuildConfig
+import com.camry.play.Car
 import com.camry.play.Hotspot
 import com.camry.play.MainActivity
 import com.camry.play.R
@@ -187,6 +188,7 @@ fun updateSheet(a: MainActivity): View {
             View.GONE
         }
 
+        subLine.setTextColor(c.mu)
         when (st) {
             UpdateStage.IDLE -> {
                 stateLine.text = Updater.message.ifEmpty { "点击「检查更新」获取最新版本" }
@@ -261,34 +263,48 @@ fun updateSheet(a: MainActivity): View {
                 foot.space()
                 foot.add(a.btn("后台继续", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
-            UpdateStage.VERIFYING, UpdateStage.INSTALLING -> {
+            UpdateStage.VERIFYING -> {
+                foot.add(a.btn("校验中...", 0, Btn.OFF), WRAP, 62)
+                foot.space()
+                foot.add(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+            }
+            UpdateStage.INSTALLING -> {
                 foot.space()
                 foot.add(a.btn("请稍候", 0, Btn.OFF), WRAP, 62)
             }
             UpdateStage.READY -> {
-                foot.add(a.btn("系统安装器", R.drawable.ic_update, Btn.CTL2) { Updater.installSystem(a) }, WRAP, 62)
-                if (armedRoot) {
-                    foot.add(a.label("3 秒后取消", 19, c.mu))
+                val moving = Car.speed > 0
+                if (moving) {
+                    subLine.text = "行车中（${Car.speed} km/h）禁止重启车机，请安全停车后再安装"
+                    subLine.setTextColor(c.warnTx)
                 }
-                foot.add(
-                    a.btn(
-                        if (armedRoot) "确认安装并重启" else "一键安装并重启",
-                        R.drawable.ic_power,
-                        if (armedRoot) Btn.DANGER_ON else Btn.PRI,
-                    ) {
-                        body.removeCallbacks(disarmRoot)
-                        if (armedRoot) {
-                            armedRoot = false
-                            Updater.installRoot(a, rebootAfter = true)
-                        } else {
-                            armedRoot = true
-                            render()
-                            body.postDelayed(disarmRoot, 3000L)
-                        }
-                    },
-                    WRAP,
-                    62,
-                )
+                foot.add(a.btn("系统安装器", R.drawable.ic_update, Btn.CTL2) { Updater.installSystem(a) }, WRAP, 62)
+                if (moving) {
+                    foot.add(a.btn("停车后可重启安装", R.drawable.ic_power, Btn.OFF), WRAP, 62)
+                } else {
+                    if (armedRoot) {
+                        foot.add(a.label("3 秒后取消", 19, c.mu))
+                    }
+                    foot.add(
+                        a.btn(
+                            if (armedRoot) "确认安装并重启" else "一键安装并重启",
+                            R.drawable.ic_power,
+                            if (armedRoot) Btn.DANGER_ON else Btn.PRI,
+                        ) {
+                            body.removeCallbacks(disarmRoot)
+                            if (armedRoot) {
+                                armedRoot = false
+                                Updater.installRoot(a, rebootAfter = true)
+                            } else {
+                                armedRoot = true
+                                render()
+                                body.postDelayed(disarmRoot, 3000L)
+                            }
+                        },
+                        WRAP,
+                        62,
+                    )
+                }
                 foot.space()
                 foot.add(a.btn("完成", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
@@ -386,8 +402,7 @@ fun uploadSheet(a: MainActivity): View {
     right.space()
     right.add(state)
 
-    fun showQr(joinedHotspot: Boolean) {
-        val addrs = UpdateUploadServer.addresses()
+    fun showQr(joinedHotspot: Boolean, addrs: List<String>) {
         val port = if (UpdateUploadServer.running) UpdateUploadServer.port else UpdateUploadServer.PORT
         if (!UpdateUploadServer.running) {
             code.text = "http://${Hotspot.ADDRESS}:$port"
@@ -424,8 +439,9 @@ fun uploadSheet(a: MainActivity): View {
     val look = Runnable {
         Thread({
             val joined = Hotspot.occupied()
-            code.post { if (code.isAttachedToWindow) showQr(joined) }
-        }, "upload-look").start()
+            val addrs = UpdateUploadServer.addresses()
+            code.post { if (code.isAttachedToWindow) showQr(joined, addrs) }
+        }, "upload-look").apply { isDaemon = true }.start()
     }
 
     val top = a.row(36, Gravity.FILL_VERTICAL)
@@ -446,7 +462,8 @@ fun uploadSheet(a: MainActivity): View {
             Updater.acceptLocalApk(dir, verified)
             body.post { if (body.isAttachedToWindow) a.openOverlay(::updateSheet) }
         }
-        showQr(Session.state == Session.CONNECTED && !Session.wired)
+        val initialAddrs = if (Hotspot.up) listOf(Hotspot.ADDRESS) else emptyList()
+        showQr(Session.state == Session.CONNECTED && !Session.wired, initialAddrs)
         Hotspot.onChange = look
         look.run()
     }, {

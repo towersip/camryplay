@@ -45,7 +45,7 @@ internal class Pal(private val car: Handler, private val events: Events) : Servi
     /** 去绑服务。绑不上返回 false（车机上没有这个服务）。 */
     fun bind(context: Context): Boolean = try {
         context.bindService(Intent(ACTION).setClassName(PACKAGE, SERVICE), this, Context.BIND_AUTO_CREATE)
-    } catch (e: SecurityException) {
+    } catch (e: Exception) {
         false
     }
 
@@ -58,6 +58,7 @@ internal class Pal(private val car: Handler, private val events: Events) : Servi
         keys = "?服务断了"
         night = keys
         speed = keys
+        if (wantSpeed) events.speed(-1)
         Logs.warn("适配层服务断了，等系统重连")
     }
 

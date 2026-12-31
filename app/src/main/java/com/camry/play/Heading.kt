@@ -67,7 +67,7 @@ class Heading {
 
     /** 陀螺仪来了一次：[rate] 是每秒往右转多少度，[ms] 是离上一次多久。返回仪表上的指针要不要动。 */
     fun gyro(rate: Float, ms: Int, speed: Int): Boolean {
-        if (dir < 0 || speed == 0) return false          // 停着时不累加，免得零点偏差让指针慢慢漂
+        if (!rate.isFinite() || dir < 0 || speed == 0) return false          // 停着时不累加，免得零点偏差让指针慢慢漂
         val raw = rate * ms.coerceIn(0, 500) / 1000f
         sum += raw
         val d = raw * scale
@@ -76,6 +76,7 @@ class Heading {
     }
 
     private fun point(d: Float): Boolean {
+        if (!d.isFinite()) return false
         dir = ((d % 360f) + 360f) % 360f
         // 多过一点才换格，免得在两格的交界上来回跳
         if (sector >= 0) {

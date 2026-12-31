@@ -163,30 +163,35 @@ object UpdateStore {
 object UpdateDownloadCache {
     private val lock = Any()
     private var retained: File? = null
+    private val active = HashSet<File>()
     private val cleanedAtStart = AtomicBoolean(false)
 
     fun root(context: Context): File = File(context.applicationContext.cacheDir, "update")
 
     fun begin(context: Context): File = synchronized(lock) {
         val dir = root(context).apply { mkdirs() }
-        pruneExcept(dir, retained)
+        pruneExcept(dir, retained, active)
         File(dir, UUID.randomUUID().toString()).apply {
             check(mkdirs()) { "无法创建更新缓存目录" }
-            retained = this
+            active.add(this)
         }
     }
 
-    fun retain(dir: File) = synchronized(lock) { retained = dir }
+    fun retain(dir: File) = synchronized(lock) {
+        active.remove(dir)
+        retained = dir
+    }
 
     fun release(dir: File, delete: Boolean) = synchronized(lock) {
-        if (delete) dir.deleteRecursively()
+        active.remove(dir)
         if (retained == dir) retained = null
+        if (delete) dir.deleteRecursively()
     }
 
     fun cleanupAtStartup(context: Context) {
         if (!cleanedAtStart.compareAndSet(false, true)) return
         synchronized(lock) {
-            pruneExcept(root(context), retained)
+            pruneExcept(root(context), retained, active)
         }
         // 清理已安装完成的外部备份旧包
         val ext = context.applicationContext.getExternalFilesDir("update") ?: return
@@ -201,10 +206,15 @@ object UpdateDownloadCache {
             }
     }
 
-    private fun pruneExcept(root: File, keep: File?) {
-        val keepCanon = keep?.canonicalFile
+    private fun pruneExcept(root: File, keep: File?, inFlight: Set<File>) {
+        val keepCanon = keep?.let { runCatching { it.canonicalFile }.getOrNull() }
+        val activeCanons = inFlight.mapNotNull { runCatching { it.canonicalFile }.getOrNull() }.toSet()
         root.listFiles().orEmpty()
-            .filter { it.isDirectory && it.canonicalFile != keepCanon }
+            .filter { f ->
+                if (!f.isDirectory) return@filter false
+                val canon = runCatching { f.canonicalFile }.getOrNull() ?: return@filter false
+                canon != keepCanon && canon !in activeCanons
+            }
             .forEach { it.deleteRecursively() }
     }
 }

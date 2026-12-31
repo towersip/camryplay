@@ -30,7 +30,7 @@ class HudGate {
     /** 记一次车速。平均值用滑动平均算，不用存这 30 秒的每个数。[now] 是开机以来的毫秒数。 */
     fun pace(speed: Int, now: Long) {
         if (speed >= CRAWL) {
-            val dt = (now - last) / 1000f
+            val dt = (now - last).coerceAtLeast(0L) / 1000f
             average = if (average == 0f) speed.toFloat() else average + (speed - average) * dt / (WINDOW + dt)
         }
         last = now

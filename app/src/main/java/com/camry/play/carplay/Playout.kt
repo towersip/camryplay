@@ -94,7 +94,7 @@ class Playout(
         // 偏出目标的四分之一才开始调；每偏一个「目标的八分之一」加一档，最多六档（千分之三）；
         // 回到八分之一以内才恢复原速，免得在边界上来回跳
         val off = level - target
-        val want = (off / (target / 8f)).toInt().coerceIn(-6, 6)
+        val want = (off / maxOf(target / 8f, 1f)).toInt().coerceIn(-6, 6)
         if (steps == 0) {
             if (want >= 2 || want <= -2) steps = want
         } else if (want == 0) {

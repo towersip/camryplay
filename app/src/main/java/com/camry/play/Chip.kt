@@ -32,11 +32,15 @@ internal object Chip {
 
     /** 打开节点，把证书先读出来留着，连接的时候就不用等。 */
     private fun warm() {
-        val t = SystemClock.uptimeMillis()
-        val problem = open() ?: if (!mfi.probe()) "芯片没有应答" else if (mfi.certificate() == null) "读不出证书" else null
-        if (problem != null) Logs.warn("鉴权芯片用不了：$problem")
-        else Logs.core("鉴权芯片就绪：地址 0x${Integer.toHexString(mfi.address)}，协议 ${mfi.protocol}，" +
-            "证书 ${mfi.certificate()?.size} 字节，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
+        try {
+            val t = SystemClock.uptimeMillis()
+            val problem = open() ?: if (!mfi.probe()) "芯片没有应答" else if (mfi.certificate() == null) "读不出证书" else null
+            if (problem != null) Logs.warn("鉴权芯片用不了：$problem")
+            else Logs.core("鉴权芯片就绪：地址 0x${Integer.toHexString(mfi.address)}，协议 ${mfi.protocol}，" +
+                "证书 ${mfi.certificate()?.size} 字节，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
+        } catch (e: Throwable) {
+            Logs.warn("鉴权芯片初始化异常：${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     /** 调试页用：从打开节点到签出一个名，整条路走一遍。 */

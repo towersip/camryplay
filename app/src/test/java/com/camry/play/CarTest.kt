@@ -292,12 +292,25 @@ class CarTest {
         media.onCurSourceChanged(1, 300, 1, 3)
         assertEquals(2, flows)
 
-        // 投屏中没有电话：按下、长按的重复、松开都吞掉，不让原厂打开电话页；投屏结束又还给车机
+        // 投屏中没有电话：有活跃 AirPlay 会话时按下、长按重复、松开都由 CarPlay 接管唤出拨号页，不让原厂打开蓝牙电话页；投屏结束又还给车机
         cast("call", 0)
+        val mockCfg = com.camry.play.carplay.Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, 200, 30, null, "Toyota")
+        val mockAir = com.camry.play.carplay.AirPlay(mockCfg, com.camry.play.carplay.Identity(ByteArray(32), ByteArray(64), "x"), Cast, Chip.mfi, { ByteArray(it) }, Cast)
+        val sessCls = Class.forName("com.camry.play.carplay.AirPlay\$Session")
+        val mockSock = object : java.net.Socket() {
+            override fun getInetAddress(): java.net.InetAddress = java.net.InetAddress.getLoopbackAddress()
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+        }
+        val mockSess = sessCls.getDeclaredConstructor(com.camry.play.carplay.AirPlay::class.java, java.net.Socket::class.java)
+            .apply { isAccessible = true }.newInstance(mockAir, mockSock)
+        sessCls.getDeclaredField("outbox").apply { isAccessible = true }.set(mockSess, com.camry.play.carplay.Outbox())
+        com.camry.play.carplay.AirPlay::class.java.getDeclaredField("session").apply { isAccessible = true }.set(mockAir, mockSess)
+        cast("air", mockAir)
         Cast::class.java.getDeclaredField("iap").run { isAccessible = true; set(Cast, android.os.Handler(Looper.getMainLooper())) }
         assertTrue(keys.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 561)))
         assertTrue(keys.onKeyEvent(KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, 561, 1)))
         assertTrue(keys.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 561)))
+        Cast::class.java.getDeclaredField("air").run { isAccessible = true; set(Cast, null) }
         Cast::class.java.getDeclaredField("iap").run { isAccessible = true; set(Cast, null) }
         assertFalse(keys.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 561)))
         assertFalse(keys.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 561)))

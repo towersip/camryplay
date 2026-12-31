@@ -52,6 +52,7 @@ object Audio {
     fun outputRate(): Int = if (manager?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE) == "44100") 44100 else 48000
 
     fun open(air: AirPlay, id: Int, type: Int, audioType: String, format: Int, input: Boolean, frames: Int): Boolean {
+        if (id !in outs.indices) return false
         val codec = Info.codec(format)
         if (codec < 0 || (codec == Info.OPUS && !Opus.ready)) return false
         val o = try {
@@ -61,20 +62,25 @@ object Audio {
             return false
         }
         if (input) o.mic = Mic(air, id, format, frames).also { it.start() }
+        val replaced: Out?
         synchronized(this) {
+            replaced = outs[id]
             outs[id] = o
             if (o.music) played = true
             route(o.music || o.talk)
         }
+        replaced?.release()
         Logs.v { "音频开：类型 $type $audioType，${Info.rate(format)} Hz ${Info.channels(format)} 声道，编码 $codec，通道 ${if (o.music) Route.MEDIA else Route.GUIDE}${if (input) "，带麦克风" else ""}" }
         return true
     }
 
     fun data(id: Int, buf: ByteArray, off: Int, len: Int) {
+        if (id !in outs.indices) return
         outs[id]?.write(buf, off, len)
     }
 
     fun close(id: Int) {
+        if (id !in outs.indices) return
         val o: Out?
         synchronized(this) {
             o = outs[id]
@@ -85,11 +91,18 @@ object Audio {
         Logs.v { "音频关：$id" }
     }
 
-    /** 会话结束。 */
-    @Synchronized
+    /** 会话结束：清理所有未关闭的音频槽位，防止旧会话或异常中断留下残留音轨/通话状态。 */
     fun end() {
-        played = false
-        route(false)
+        val stale = ArrayList<Out>()
+        synchronized(this) {
+            for (i in outs.indices) {
+                outs[i]?.let { stale.add(it) }
+                outs[i] = null
+            }
+            played = false
+            route(false)
+        }
+        for (o in stale) o.release()
     }
 
     /** 界面回到前台。手机正开着音乐那一路才管，见 [Route.back]。 */
@@ -192,7 +205,15 @@ object Audio {
         private var speed: Int
         private var reported = 0
         private var wide = false
-        private val feed = Feed({ playout.wrote(it) }, { Thread.sleep(5) })
+        private val writeLock = Any()
+        @Volatile private var released = false
+        private val feed = Feed({ playout.wrote(it) }, {
+            try {
+                Thread.sleep(5)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        })
         private var opus = 0L
         private var pcm: ShortArray? = null
         private var own = 0L                    // 车机自带的 AAC 解码库；0 是没用上
@@ -246,11 +267,23 @@ object Audio {
                         if (own != 0L) ownPcm = ByteArray(Aac.FRAME_BYTES) else aac = systemAac()
                     }
                 }
+                track.play()
             } catch (e: Exception) {
+                if (opus != 0L) {
+                    Opus.decoderFree(opus)
+                    opus = 0
+                }
+                if (own != 0L) {
+                    Aac.decoderFree(own)
+                    own = 0
+                }
+                try {
+                    aac?.release()
+                } catch (_: RuntimeException) {
+                }
                 track.release()
                 throw IllegalStateException(e.message)
             }
-            track.play()
         }
 
         private var prioSet = false
@@ -311,34 +344,37 @@ object Audio {
         }
 
         fun write(buf: ByteArray, off: Int, len: Int) {
-            val now = SystemClock.uptimeMillis()
-            arrivals.packet(buf, off - 12, now)
-            mic?.heard()
-            val drop = pace(now)
-            when (codec) {
-                Info.PCM -> {
-                    if (!drop) {
-                        // 手机发的是高位在前，系统要低位在前：原地对调
-                        var i = off
-                        val end = off + (len and 1.inv())
-                        while (i < end) {
-                            val t = buf[i]
-                            buf[i] = buf[i + 1]
-                            buf[i + 1] = t
-                            i += 2
+            synchronized(writeLock) {
+                if (released || off < 12 || len < 0 || off + len > buf.size) return
+                val now = SystemClock.uptimeMillis()
+                arrivals.packet(buf, off - 12, now)
+                mic?.heard()
+                val drop = pace(now)
+                when (codec) {
+                    Info.PCM -> {
+                        if (!drop) {
+                            // 手机发的是高位在前，系统要低位在前：原地对调
+                            var i = off
+                            val end = off + (len and 1.inv())
+                            while (i < end) {
+                                val t = buf[i]
+                                buf[i] = buf[i + 1]
+                                buf[i + 1] = t
+                                i += 2
+                            }
+                            feed.push(end - off, frameBytes) { track.write(buf, off + it, end - off - it, AudioTrack.WRITE_NON_BLOCKING) }
                         }
-                        feed.push(end - off, frameBytes) { track.write(buf, off + it, end - off - it, AudioTrack.WRITE_NON_BLOCKING) }
                     }
+                    Info.OPUS -> {
+                        // 即使跳过写入也要先喂给解码器，保持 Opus 内部预测状态连续
+                        val p = pcm!!
+                        val n = if (opus != 0L) Opus.decode(opus, buf, off, len, p) else 0
+                        if (!drop && n > 0) feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
+                    }
+                    else -> decodeAac(buf, off, len)
                 }
-                Info.OPUS -> {
-                    // 即使跳过写入也要先喂给解码器，保持 Opus 内部预测状态连续
-                    val p = pcm!!
-                    val n = Opus.decode(opus, buf, off, len, p)
-                    if (!drop && n > 0) feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
-                }
-                else -> decodeAac(buf, off, len)
+                arrivals.done(SystemClock.uptimeMillis())
             }
-            arrivals.done(SystemClock.uptimeMillis())
         }
 
         private fun systemAac(): MediaCodec {
@@ -403,19 +439,23 @@ object Audio {
         }
 
         fun release() {
-            if (gapAt != 0L) caughtUp(SystemClock.uptimeMillis())
+            released = true
             mic?.quit()
-            try {
-                aac?.release()
-            } catch (e: RuntimeException) {
-            }
-            if (opus != 0L) Opus.decoderFree(opus)
-            opus = 0
-            if (own != 0L) Aac.decoderFree(own)
-            own = 0
-            try {
-                track.release()
-            } catch (e: RuntimeException) {
+            synchronized(writeLock) {
+                if (gapAt != 0L) caughtUp(SystemClock.uptimeMillis())
+                try {
+                    aac?.release()
+                } catch (_: RuntimeException) {
+                }
+                aac = null
+                if (opus != 0L) Opus.decoderFree(opus)
+                opus = 0
+                if (own != 0L) Aac.decoderFree(own)
+                own = 0
+                try {
+                    track.release()
+                } catch (_: RuntimeException) {
+                }
             }
         }
     }
@@ -433,6 +473,9 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
 
     @Volatile
     private var quit = false
+
+    @Volatile
+    private var activeRec: AudioRecord? = null
 
     /** 这一路的第一包声音到了。每包都会调，所以只在第一次做事。 */
     fun heard() {
@@ -452,10 +495,14 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
     }
 
     fun quit() {
+        val r: AudioRecord?
         synchronized(this) {
             quit = true
+            r = activeRec
             (this as Object).notifyAll()
         }
+        // 主动 stop 打断阻塞中的 AudioRecord.read()，避免车机音频驱动异常时录音线程永久挂起
+        runCatching { r?.stop() }
     }
 
     override fun run() {
@@ -488,6 +535,10 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
         val samples = if (opus) 960 else pcmSamples(rate, frames)
         val step = if (opus) clock / 50 else samples
         val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (min <= 0) {
+            Logs.warn("麦克风不支持该采样率（$rate Hz）")
+            return
+        }
         val rec = try {
             AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, samples * 4))
         } catch (e: RuntimeException) {
@@ -497,6 +548,13 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
             rec?.release()
             Logs.warn("麦克风打不开（$rate Hz）")
             return
+        }
+        synchronized(this) {
+            if (quit) {
+                rec.release()
+                return
+            }
+            activeRec = rec
         }
         // 位率跟着时钟走：16 / 24 / 48 kHz 对应每秒 48 / 64 / 96 千位
         val enc = if (opus) Opus.encoderNew(48000, if (clock == 16000) 48000 else if (clock == 24000) 64000 else 96000) else 0L
@@ -511,17 +569,22 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
             Logs.v { "麦克风开：$rate Hz，每包 $samples 个采样" }
             while (!quit) {
                 var got = 0
-                while (got < samples) {
+                while (got < samples && !quit) {
                     val n = rec.read(pcm, got, samples - got)
                     if (n <= 0) return
                     got += n
                 }
+                if (quit) return
                 val len = if (opus) Opus.encode(enc, pcm, samples, out, 0, out.size) else bigEndian(pcm, samples, out)
                 if (len <= 0) continue
                 if (!air.micSend(id, out, 0, len, step)) return
             }
+        } catch (e: Exception) {
+            if (!quit) Logs.warn("麦克风线程异常退出：${e.message}")
         } finally {
-            rec.release()
+            synchronized(this) { activeRec = null }
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
             if (enc != 0L) Opus.encoderFree(enc)
         }
     }

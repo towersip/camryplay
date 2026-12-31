@@ -58,13 +58,25 @@ JNIEXPORT jstring JNICALL Java_com_camry_play_carplay_Crypto_open0(JNIEnv *env, 
     *(void **)&f_from_seed = dlsym(lib, "ED25519_keypair_from_seed");
     *(void **)&f_keypair = dlsym(lib, "ED25519_keypair");
     if (!missing && !f_from_seed && !f_keypair) missing = "ED25519_keypair";
+    if (missing) {
+        f_chacha = NULL;
+        f_init = NULL;
+        f_cleanup = NULL;
+        f_seal = NULL;
+        f_open = NULL;
+        f_x25519 = NULL;
+        f_sign = NULL;
+        f_verify = NULL;
+        f_from_seed = NULL;
+        f_keypair = NULL;
+    }
     return missing ? (*env)->NewStringUTF(env, missing) : NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_camry_play_carplay_Crypto_aeadNew(JNIEnv *env, jclass c, jbyteArray jkey) {
     (void)c;
     uint8_t key[32];
-    if (!f_init || (*env)->GetArrayLength(env, jkey) != 32) return 0;
+    if (!f_init || !jkey || (*env)->GetArrayLength(env, jkey) != 32) return 0;
     (*env)->GetByteArrayRegion(env, jkey, 0, 32, (jbyte *)key);
     aead_t *a = NULL;
     if (posix_memalign((void **)&a, 16, sizeof *a) != 0) return 0;
@@ -82,7 +94,7 @@ JNIEXPORT void JNICALL Java_com_camry_play_carplay_Crypto_aeadFree(JNIEnv *env, 
     (void)env, (void)c;
     aead_t *a = (aead_t *)(intptr_t)h;
     if (!a) return;
-    f_cleanup(a->ctx);
+    if (f_cleanup) f_cleanup(a->ctx);
     free(a);
 }
 
@@ -91,20 +103,22 @@ static jint run(JNIEnv *env, int seal, jlong h, jbyteArray jnonce, jbyteArray ja
                 jint len, jint room) {
     aead_t *a = (aead_t *)(intptr_t)h;
     uint8_t nonce[NONCE], ad[160];
-    if (!a || !p || len < 0 || (*env)->GetArrayLength(env, jnonce) != NONCE) return -1;
+    aead_fn fn = seal ? f_seal : f_open;
+    if (!a || !fn || !p || !jnonce || len < 0 || (*env)->GetArrayLength(env, jnonce) != NONCE) return -1;
     if (seal ? len > room - TAG : (len < TAG || len > room)) return -1;
     if (ad_len < 0 || ad_len > (jint)sizeof ad || ad_off < 0) return -1;
     if (ad_len > 0 && (!jad || ad_len > (*env)->GetArrayLength(env, jad) - ad_off)) return -1;
     (*env)->GetByteArrayRegion(env, jnonce, 0, NONCE, (jbyte *)nonce);
     if (ad_len > 0) (*env)->GetByteArrayRegion(env, jad, ad_off, ad_len, (jbyte *)ad);
     size_t out = 0;
-    int ok = (seal ? f_seal : f_open)(a->ctx, p, &out, seal ? (size_t)len + TAG : (size_t)len, nonce, NONCE, p,
-                                      (size_t)len, ad, (size_t)ad_len);
+    int ok = fn(a->ctx, p, &out, seal ? (size_t)len + TAG : (size_t)len, nonce, NONCE, p,
+                (size_t)len, ad, (size_t)ad_len);
     return ok ? (jint)out : -1;
 }
 
 static jint array(JNIEnv *env, int seal, jlong h, jbyteArray n, jbyteArray ad, jint ad_off, jint ad_len, jbyteArray buf,
                   jint off, jint len) {
+    if (!buf) return -1;
     jint size = (*env)->GetArrayLength(env, buf);
     if (off < 0 || len < 0 || off > size || len > size - off) return -1;
     /* 这里不用「临界」取数组：中间还要调别的 JNI 函数。数组是原地改，写回一次。 */
@@ -217,7 +231,7 @@ JNIEXPORT jboolean JNICALL Java_com_camry_play_carplay_Crypto_x25519(JNIEnv *env
                                                                      jbyteArray jpeer) {
     (void)c;
     uint8_t priv[32], peer[32], out[32];
-    if (!f_x25519 || !bytes(env, jpriv, priv, 32) || !bytes(env, jpeer, peer, 32)) return JNI_FALSE;
+    if (!f_x25519 || !jout || !bytes(env, jpriv, priv, 32) || !bytes(env, jpeer, peer, 32)) return JNI_FALSE;
     if ((*env)->GetArrayLength(env, jout) != 32) return JNI_FALSE;
     int ok = f_x25519(out, priv, peer);
     memset(priv, 0, sizeof priv);
@@ -231,7 +245,8 @@ JNIEXPORT jboolean JNICALL Java_com_camry_play_carplay_Crypto_edKeypair(JNIEnv *
                                                                         jbyteArray jpub, jbyteArray jpriv) {
     (void)c;
     uint8_t seed[32], pub[32], priv[64];
-    if (!bytes(env, jseed, seed, 32) || (*env)->GetArrayLength(env, jpub) != 32 || (*env)->GetArrayLength(env, jpriv) != 64)
+    if (!jpub || !jpriv || !bytes(env, jseed, seed, 32) || (*env)->GetArrayLength(env, jpub) != 32 ||
+        (*env)->GetArrayLength(env, jpriv) != 64)
         return JNI_FALSE;
     if (f_from_seed) f_from_seed(pub, priv, seed);
     else if (f_keypair) f_keypair(pub, priv); /* 老版本没有按种子生成的函数：用库自己的随机数 */
@@ -247,7 +262,7 @@ JNIEXPORT jboolean JNICALL Java_com_camry_play_carplay_Crypto_edSign(JNIEnv *env
                                                                      jbyteArray jsig) {
     (void)c;
     uint8_t priv[64], sig[64];
-    if (!f_sign || !jmsg || !bytes(env, jpriv, priv, 64) || (*env)->GetArrayLength(env, jsig) != 64) return JNI_FALSE;
+    if (!f_sign || !jmsg || !jsig || !bytes(env, jpriv, priv, 64) || (*env)->GetArrayLength(env, jsig) != 64) return JNI_FALSE;
     jint n = (*env)->GetArrayLength(env, jmsg);
     jbyte *m = (*env)->GetByteArrayElements(env, jmsg, NULL);
     if (!m) return JNI_FALSE;

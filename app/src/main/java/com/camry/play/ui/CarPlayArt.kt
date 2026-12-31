@@ -568,9 +568,26 @@ class DockHeaderView(ctx: Context) : LinearLayout(ctx) {
         batteryIcon.invalidate()
     }
 
+    private fun syncTicker() {
+        removeCallbacks(ticker)
+        if (isAttachedToWindow && windowVisibility == VISIBLE && isShown) {
+            ticker.run()
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        ticker.run()
+        syncTicker()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncTicker()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncTicker()
     }
 
     override fun onDetachedFromWindow() {

@@ -163,9 +163,11 @@ object Logs {
         out.flush()
     }
 
+    private val tz: TimeZone = TimeZone.getDefault()
+
     /** 一行的时间部分：时:分:秒.毫秒，按车机时区。 */
     fun clock(sb: StringBuilder, t: Long) {
-        val ms = (((t + TimeZone.getDefault().getOffset(t)) % 86400000 + 86400000) % 86400000).toInt()
+        val ms = (((t + tz.getOffset(t)) % 86400000 + 86400000) % 86400000).toInt()
         two(sb, ms / 3600000); sb.append(':')
         two(sb, ms / 60000 % 60); sb.append(':')
         two(sb, ms / 1000 % 60); sb.append('.')
@@ -193,10 +195,14 @@ object Logs {
                 all.read(c)
                 sb.setLength(0)
                 for (i in 0 until c.count) {
-                    val d = (c.time[i] + TimeZone.getDefault().getOffset(c.time[i])) / 86400000
+                    val d = (c.time[i] + tz.getOffset(c.time[i])) / 86400000
                     if (d != day || out == null) {
-                        out?.write(sb.toString().toByteArray())
-                        out?.close()
+                        try {
+                            out?.write(sb.toString().toByteArray())
+                        } finally {
+                            runCatching { out?.close() }
+                            out = null
+                        }
                         sb.setLength(0)
                         day = d
                         out = open(dir, name.format(Date(c.time[i])))
@@ -205,7 +211,8 @@ object Logs {
                 }
                 out?.write(sb.toString().toByteArray())
             } catch (e: Exception) {
-                // 盘满或目录没了：丢掉这一批，内存里的还在。
+                // 盘满或目录没了：先关掉旧句柄防止 FD 泄漏，丢掉这一批，内存里的还在。
+                runCatching { out?.close() }
                 out = null
             }
         }

@@ -43,7 +43,9 @@ import com.camry.play.ui.put
 import com.camry.play.ui.quickSheet
 import com.camry.play.ui.row
 import com.camry.play.ui.space
+import com.camry.play.ui.uploadSheet
 import com.camry.play.ui.weight
+import com.camry.play.update.UpdateUploadServer
 
 /**
  * 唯一的 Activity。三层：真实 iOS CarPlay 风格主界面（流光壁纸 + 104dp 左侧图标 Dock + 分屏仪表盘/严格裁切二级页）、投屏画面、弹出面板。
@@ -70,6 +72,8 @@ class MainActivity : Activity() {
     /** 车机顶栏的高度（像素）。 */
     private var topBar = 0
     private var overlayMaker: ((MainActivity) -> View)? = null
+    /** 投屏或局域网传包进行中自动昼夜切换时先挂起，等退回应用或关弹窗再重绘，避免行车中重建整屏视图或中断上传。 */
+    private var themeDirty = false
 
     var page = 0
         private set
@@ -99,7 +103,8 @@ class MainActivity : Activity() {
             Prefs.DEBUG -> {
                 Logs.verbose = Prefs.on(Prefs.DEBUG)
                 Logs.core(if (Logs.verbose) "调试模式已打开，开始记录全部日志" else "调试模式已关闭")
-                Share.sync(this)
+                val appCtx = applicationContext
+                Thread({ Share.sync(appCtx) }, "share-sync").apply { isDaemon = true }.start()
                 if (page == LOG_PAGE) show(page)
             }
         }
@@ -155,6 +160,15 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        // 切离前台（例如按 Home、倒车影像、原厂收音机）时立即停掉手机传包端口，防止后台长期监听 8990
+        if (UpdateUploadServer.running) {
+            UpdateUploadServer.stop()
+            if (overlayMaker === ::uploadSheet) closeOverlay()
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         Session.unlisten(onSession)
         Prefs.unlisten(onPref)
@@ -195,6 +209,11 @@ class MainActivity : Activity() {
 
     private fun applyTheme() {
         if (!pickTheme()) return
+        if (projection.active || UpdateUploadServer.running) {
+            themeDirty = true
+            return
+        }
+        themeDirty = false
         build()
         val make = overlayMaker
         if (make != null) openOverlay(make)
@@ -434,7 +453,12 @@ class MainActivity : Activity() {
 
     fun hideProjection() {
         projection.active = false
-        shell?.visibility = View.VISIBLE
+        if (themeDirty) {
+            themeDirty = false
+            build()
+        } else {
+            shell?.visibility = View.VISIBLE
+        }
         closeOverlay()
     }
 
@@ -449,6 +473,10 @@ class MainActivity : Activity() {
         overlay?.let { root.removeView(it) }
         overlay = null
         overlayMaker = null
+        if (themeDirty && !projection.active && !UpdateUploadServer.running) {
+            themeDirty = false
+            build()
+        }
     }
 
     fun modal(width: Int, body: LinearLayout): View {

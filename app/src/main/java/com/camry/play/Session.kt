@@ -52,7 +52,7 @@ object Session {
         private set
 
     private var complete = false
-    private val listeners = ArrayList<Runnable>()
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<Runnable>()
 
     /** app 启动时读回上次存的。 */
     fun load() {
@@ -61,7 +61,7 @@ object Session {
     }
 
     fun listen(l: Runnable) {
-        listeners.add(l)
+        listeners.addIfAbsent(l)
     }
 
     fun unlisten(l: Runnable) {
@@ -148,6 +148,6 @@ object Session {
     }
 
     private fun changed() {
-        for (i in listeners.indices) listeners[i].run()
+        for (l in listeners) l.run()
     }
 }

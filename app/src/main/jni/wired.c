@@ -337,7 +337,12 @@ static void *reader(void *x) {
                 step(4);
             }
             frame('I', b, n);
-        } else if (!enabled || (n < 0 && errno != EAGAIN && errno != EINTR)) usleep(100000);
+        } else if (n < 0 && errno == EAGAIN && enabled) {
+            struct pollfd p = {.fd = epout, .events = POLLIN};
+            poll(&p, 1, 50);
+        } else if (n == 0 && enabled) {
+            usleep(1000);
+        } else if (!enabled || (n < 0 && errno != EINTR)) usleep(100000);
     }
     return x;
 }
@@ -446,7 +451,7 @@ static int reload(const char *sel) {
     long from = ms();
     pthread_t g;
     switched = 0;
-    pthread_create(&g, 0, guard, 0); /* 卡在内核里就把原因记下来 */
+    if (pthread_create(&g, 0, guard, 0) == 0) pthread_detach(g); /* 卡在内核里就把原因记下来 */
     say("> 卸驱动");
     must(DRIVER "/unbind", UDC);
     must(SEL, sel);
@@ -499,6 +504,7 @@ static void opened_up(void) {
 static int link_up(const char *was) {
     struct ifreq r = {0};
     int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), e;
+    if (s < 0) return say("网卡 %s 建不了套接字：%s", was, strerror(errno)), 0;
     snprintf(r.ifr_name, IFNAMSIZ, "%s", was);
     snprintf(r.ifr_newname, IFNAMSIZ, "%s", NIC);
     e = strcmp(was, NIC) && ioctl(s, SIOCSIFNAME, &r) < 0;
@@ -718,6 +724,11 @@ static int stock_host(void) {
 static void *kernel(void *path) {
     char b[1024];
     int in = open("/dev/kmsg", O_RDONLY | O_CLOEXEC), out = open(path, O_WRONLY | O_CREAT | O_APPEND | O_SYNC | O_CLOEXEC, 0644);
+    if (in < 0 || out < 0) {
+        if (in >= 0) close(in);
+        if (out >= 0) close(out);
+        return 0;
+    }
     fchmod(out, 0644);
     lseek(in, 0, SEEK_END);
     for (;;) {
@@ -725,6 +736,8 @@ static void *kernel(void *path) {
         if (n > 0 && !memmem(b, n, "brcm", 4) && write(out, b, n) < 0) break;
         if (n < 0 && errno != EPIPE) break;
     }
+    close(in);
+    close(out);
     return 0;
 }
 
@@ -868,12 +881,13 @@ int main(int argc, char **argv) {
     if (automatic) {
         /* app 崩了又起来：等上一个还原完 */
         snprintf(path, sizeof path, "%s/wired.lock", argv[2]);
-        flock(open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600), LOCK_EX);
+        int lfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (lfd >= 0) flock(lfd, LOCK_EX);
         snprintf(path, sizeof path, "%s/wired.log", argv[2]);
     }
     file = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (automatic ? O_TRUNC : 0), 0644);
     lazy = automatic;
-    fchmod(file, 0644); /* 不受 umask 影响，app 自己要能读 */
+    if (file >= 0) fchmod(file, 0644); /* 不受 umask 影响，app 自己要能读 */
     say("==== %s", argv[1]);
     if (!strcmp(argv[1], "restore")) {
         put("/proc/sys/kernel/panic_on_oops", PANIC);
@@ -900,7 +914,7 @@ int main(int argc, char **argv) {
     static char klog[220];
     snprintf(klog, sizeof klog, "%s/wired-kmsg.log", argv[2]);
     if (automatic) unlink(klog);
-    pthread_create(&t, 0, kernel, klog);
+    if (pthread_create(&t, 0, kernel, klog) == 0) pthread_detach(t);
     if (!automatic) {
         /* 内核出错时先不重启，好把原因记下来；退出时 restore 改回去 */
         get("/proc/sys/kernel/panic_on_oops", oops, sizeof oops);

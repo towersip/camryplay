@@ -51,6 +51,8 @@ object Video {
 
     /** Surface 每来一次、没一次就加一。系统每次给的是同一个 Surface 对象，靠它认不出换没换过。在 [lock] 里动。 */
     private var turn = 0
+    private var activeSurface: Surface? = null
+    private var keeping = false
 
     /** 建一个已经开始工作的解码器、等一会儿。测试里换成假的。 */
     internal var make: (Surface) -> MediaCodec = ::create
@@ -65,6 +67,10 @@ object Video {
 
     /** 已经喂过解码参数、并且从关键帧开始接上了的那个解码器。只在画面流的线程上用。 */
     private var fed: MediaCodec? = null
+    private var stallSince = 0L
+    private var reviveAt = 0L
+    @Volatile
+    private var recovering: MediaCodec? = null
 
     /** 我们的界面是不是在前台。出错时的日志和 [Boot] 用。 */
     @Volatile
@@ -94,6 +100,8 @@ object Video {
             mine = ++turn
             old = codec
             codec = null
+            activeSurface = s
+            if (s != null) keeping = true
         }
         // Surface 要销毁了：先让解码器停下。只在界面进出后台时发生。
         // 不能一直等：解码器可能正在等这个 Surface 腾出一格，而我们不返回它就不会销毁，两边会互相等死
@@ -110,16 +118,20 @@ object Video {
     /** 让解码器一直在，直到这个 Surface 没了：出错就重建。 */
     private fun keep(s: Surface, mine: Int) {
         var fails = 0
-        while (true) {
-            val frames = run(s, mine)
-            if (frames < 0) return
-            if (frames > 0) fails = 0           // 刚才还好好的：马上重建
-            else if (++fails < TRIES) nap(RETRY_MS)
-            else {
-                host?.log("解码器连着 $TRIES 次没建成，不试了")
-                return
+        try {
+            while (true) {
+                val frames = run(s, mine)
+                if (frames < 0) return
+                if (frames > 0) fails = 0           // 刚才还好好的：马上重建
+                else if (++fails < TRIES) nap(RETRY_MS)
+                else {
+                    host?.log("解码器连着 $TRIES 次没建成，稍后有新画面再试")
+                    return
+                }
+                synchronized(lock) { if (turn != mine) return }
             }
-            synchronized(lock) { if (turn != mine) return }
+        } finally {
+            synchronized(lock) { if (turn == mine) keeping = false }
         }
     }
 
@@ -168,7 +180,7 @@ object Video {
         if (back) host?.needKeyFrame()
 
         val info = MediaCodec.BufferInfo()
-        var failure: IllegalStateException? = null
+        var failure: RuntimeException? = null
         var drawing = false
         var frames = 0
         var asks = 0
@@ -193,8 +205,8 @@ object Video {
                     host?.onFirstFrame(true)
                 }
             }
-        } catch (e: IllegalStateException) {
-            // 解码器被释放了（正常），或者它自己出了错
+        } catch (e: RuntimeException) {
+            // 解码器被释放了（正常）、媒体服务重启或它自己出了错
             failure = e
         }
         val broken: Boolean
@@ -202,6 +214,7 @@ object Video {
             broken = codec === c
             if (broken) codec = null
         }
+        if (recovering === c) recovering = null
         if (!broken) return -1
         failedAt = SystemClock.uptimeMillis()
         host?.log("解码器出错，重建：${if (drawing) "上屏" else "取画面"}时，${reason(failure)}，已放 $frames 帧，" +
@@ -211,7 +224,7 @@ object Video {
     }
 
     /** 错误的类型和系统给的说明。 */
-    internal fun reason(e: IllegalStateException?): String =
+    internal fun reason(e: RuntimeException?): String =
         if (e is MediaCodec.CodecException) "解码器报错 ${e.diagnosticInfo}（${if (e.isTransient) "暂时的" else if (e.isRecoverable) "可恢复" else "不可恢复"}）"
         else "${e?.javaClass?.simpleName} ${e?.message ?: "没有说明"}"
 
@@ -219,6 +232,7 @@ object Video {
     fun config(sets: ByteArray) {
         this.sets = sets
         fed = null
+        stallSince = 0L
     }
 
     /** 一帧（起始码格式），从 buf 的当前位置到末尾。在画面流的线程上调；buf 用完就可以复用。 */
@@ -229,6 +243,7 @@ object Video {
                 first = true
                 host?.onFirstFrame(false)
             }
+            maybeRevive()
             return
         }
         if (c !== fed) {
@@ -238,13 +253,54 @@ object Video {
                 return
             }
             val s = sets ?: return
-            if (!put(c, ByteBuffer.wrap(s), MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) return
+            if (!put(c, ByteBuffer.wrap(s), MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) {
+                noteStall(c)
+                return
+            }
             fed = c
         }
         if (!put(c, buf, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)) {
             fed = null
+            noteStall(c)
             askKey()
+        } else {
+            stallSince = 0L
         }
+    }
+
+    /** 硬解卡死自愈：连续 2 秒塞不进任何帧（i.MX6 VPU 偶发无响应），主动释放当前解码器触发 keep() 重建，防止行车画面永久定格。 */
+    private fun noteStall(c: MediaCodec) {
+        val now = SystemClock.uptimeMillis()
+        if (stallSince == 0L) {
+            stallSince = now
+            return
+        }
+        if (now - stallSince < 2000L || codec !== c || recovering === c) return
+        stallSince = 0L
+        recovering = c
+        host?.log("硬解连续 2 秒塞不进画面，主动释放并重建")
+        Thread({ release(c) }, "video-recover").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 若先前因媒体服务重启超过重试上限而退出，前台画面还在且仍有新帧到来时每隔 5 秒尝试拉回解码器。 */
+    private fun maybeRevive() {
+        val now = SystemClock.uptimeMillis()
+        if (now - reviveAt < 5000L) return
+        val s: Surface
+        val mine: Int
+        synchronized(lock) {
+            if (keeping || codec != null) return
+            val cur = activeSurface ?: return
+            if (!cur.isValid) return
+            s = cur
+            mine = turn
+            keeping = true
+        }
+        reviveAt = now
+        Thread({ keep(s, mine) }, "video").start()
     }
 
     /** 塞不进去（解码器 20 毫秒内腾不出输入缓冲，或者已经被释放）返回 false。 */
@@ -262,7 +318,7 @@ object Video {
             b.put(buf)
             c.queueInputBuffer(i, 0, len, System.nanoTime() / 1000, flags)
             return true
-        } catch (e: IllegalStateException) {
+        } catch (e: RuntimeException) {
             return false
         }
     }

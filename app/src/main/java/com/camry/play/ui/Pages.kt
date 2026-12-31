@@ -27,7 +27,22 @@ import com.camry.play.update.Updater
 fun connectPage(a: MainActivity): Page {
     val c = Theme.c
     val sw = maxOf(1, a.dp(1))
-    val root = a.row(18, Gravity.FILL_VERTICAL)
+    var trackDirty = false
+    var paintTrackFn: (() -> Unit)? = null
+    val root = object : LinearLayout(a) {
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility == View.VISIBLE && isAttachedToWindow && isShown && trackDirty) {
+                trackDirty = false
+                paintTrackFn?.invoke()
+            }
+        }
+    }.apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.FILL_VERTICAL
+        dividerDrawable = android.graphics.drawable.GradientDrawable().apply { setSize(a.dp(18), a.dp(18)) }
+        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+    }
 
     // ==================== 左侧 55%：CarPlay 标志性主视图大卡片 ====================
     val leftCard = FrameLayout(a)
@@ -174,9 +189,10 @@ fun connectPage(a: MainActivity): Page {
         if (root.isAttachedToWindow) refreshFn()
     }
     var timerLabel: TextView? = null
+    var lastUpdateBadge = ""
     val tick = object : Runnable {
         override fun run() {
-            if (Session.state != Session.CONNECTING) return
+            if (!root.isAttachedToWindow || Session.state != Session.CONNECTING) return
             val sec = seconds((SystemClock.uptimeMillis() - Session.startedAt).toInt())
             timerLabel?.text = "连接中 ${sec}s"
             root.postDelayed(this, 150)
@@ -224,6 +240,7 @@ fun connectPage(a: MainActivity): Page {
     }
 
     fun refresh() {
+        if (!root.isAttachedToWindow) return
         val s = Session
         val mode = WifiMode.wrong
         root.removeCallbacks(tick)
@@ -396,6 +413,7 @@ fun connectPage(a: MainActivity): Page {
         quickGrid.removeAllViews()
         val avail = Updater.available
         val updateReady = Updater.stage == UpdateStage.READY
+        lastUpdateBadge = "$updateReady|${avail?.version.orEmpty()}"
         val updateSub = when {
             updateReady -> "待安装"
             avail != null -> "新版 ${avail.version}"
@@ -448,15 +466,31 @@ fun connectPage(a: MainActivity): Page {
             mediaRightSlot.put(logBtn, WRAP, 42)
         }
 
+        trackDirty = false
         paintTrack()
     }
     refreshFn = ::refresh
+    paintTrackFn = ::paintTrack
 
     val onSession = Runnable { refresh() }
-    val onTrack = Runnable { if (root.isAttachedToWindow) paintTrack() }
+    // 下载进度每秒派发 4 次：只有「待安装 / 新版本」文案真变化时才重建快捷卡片，避免高频销毁重建 View
+    val onUpdater = Runnable {
+        if (!root.isAttachedToWindow) return@Runnable
+        val badge = "${Updater.stage == UpdateStage.READY}|${Updater.available?.version.orEmpty()}"
+        if (badge != lastUpdateBadge) refresh()
+    }
+    val onTrack = Runnable {
+        if (!root.isAttachedToWindow) return@Runnable
+        if (!root.isShown) {
+            trackDirty = true
+            return@Runnable
+        }
+        trackDirty = false
+        paintTrack()
+    }
     root.whileAttached(
-        { Session.listen(onSession); Updater.listen(onSession); WifiMode.onChange = onSession; Car.onTrack = onTrack; refresh() },
-        { Session.unlisten(onSession); Updater.unlisten(onSession); WifiMode.onChange = null; Car.onTrack = null; root.removeCallbacks(tick); root.removeCallbacks(disarm) },
+        { Session.listen(onSession); Updater.listen(onUpdater); WifiMode.onChange = onSession; Car.onTrack = onTrack; refresh() },
+        { Session.unlisten(onSession); Updater.unlisten(onUpdater); WifiMode.onChange = null; Car.onTrack = null; root.removeCallbacks(tick); root.removeCallbacks(disarm) },
     )
 
     return Page(root)
@@ -696,9 +730,13 @@ fun basePage(a: MainActivity): Page {
         MATCH,
         WRAP,
     )
+    var lastUpdateKey = ""
     fun syncUpdateRow() {
         val avail = Updater.available
         val ready = Updater.stage == UpdateStage.READY
+        val key = "$ready|${avail?.version.orEmpty()}"
+        if (key == lastUpdateKey) return
+        lastUpdateKey = key
         updateSubView?.text = when {
             ready -> "已下载新版本，点击立即安装"
             avail != null -> "发现新版本 ${avail.version}（当前 ${BuildConfig.VERSION_NAME}）"

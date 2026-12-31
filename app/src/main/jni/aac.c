@@ -71,6 +71,7 @@ static decoder *cur;
 static size_t *block(void *p) { return (size_t *)((uint8_t *)p - HEAD); }
 
 static void *m_malloc(size_t n) {
+    if (n > SIZE_MAX - HEAD) return NULL;
     decoder *d = cur;
     if (d && d->spare && block(d->spare)[0] == n) {
         void *p = d->spare;
@@ -97,6 +98,7 @@ static void m_free(void *p) {
 }
 
 static void *m_calloc(uint32_t count, uint32_t size) {
+    if (size && count > SIZE_MAX / size) return NULL;
     size_t n = (size_t)count * size;
     void *p = m_malloc(n);
     if (p) memset(p, 0, n);
@@ -137,7 +139,7 @@ __attribute__((noinline)) static void aac_free(decoder *d) {
     if (!d) return;
     pthread_mutex_lock(&lock);
     cur = d;
-    if (d->h) f_delete(d->h);
+    if (d->h && f_delete) f_delete(d->h);
     cur = NULL;
     pthread_mutex_unlock(&lock);
     KEEP_VFP;
@@ -258,7 +260,7 @@ JNIEXPORT jint JNICALL Java_com_camry_play_carplay_Aac_decode(JNIEnv *env, jclas
                                                               jbyteArray out) {
     (void)c;
     decoder *d = (decoder *)(intptr_t)h;
-    if (!d || off < 0 || len <= 0 || len > IN_MAX || (jlong)off + len > (*env)->GetArrayLength(env, data)) return -1;
+    if (!d || !data || !out || off < 0 || len <= 0 || len > IN_MAX || (jlong)off + len > (*env)->GetArrayLength(env, data)) return -1;
     (*env)->GetByteArrayRegion(env, data, off, len, (jbyte *)d->in);
     jint n = aac_decode(d, (uint32_t)len);
     if (n <= 0) return n;

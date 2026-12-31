@@ -4,17 +4,20 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.camry.play.BuildConfig
+import com.camry.play.Car
 import com.camry.play.Link
 import com.camry.play.Logs
 import com.camry.play.Prefs
 import com.camry.play.Session
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLConnection
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 在线升级主控制器：
@@ -44,6 +47,7 @@ object Updater {
     private val listeners = CopyOnWriteArrayList<Runnable>()
     private val generation = AtomicInteger(0)
     @Volatile private var cancelFlag = AtomicBoolean(false)
+    private val activeConn = AtomicReference<HttpURLConnection?>(null)
     private var downloadDir: File? = null
     private val started = AtomicBoolean(false)
 
@@ -60,6 +64,22 @@ object Updater {
 
     private fun notifyChanged() {
         main.post { for (l in listeners) l.run() }
+    }
+
+    private fun postIfCurrent(gen: Int, block: () -> Unit) {
+        main.post {
+            if (gen != generation.get()) return@post
+            block()
+            for (l in listeners) l.run()
+        }
+    }
+
+    private fun abortActiveConn() {
+        val c = activeConn.getAndSet(null) ?: return
+        Thread({ runCatching { c.disconnect() } }, "update-abort").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /** 进程启动时在 App.onCreate 调用一次：读取已缓存的可升级版本、安排延迟清理与静默检查。 */
@@ -82,10 +102,11 @@ object Updater {
         main.postDelayed({ maybeAutoCheck(app) }, 90_000L)
     }
 
-    private fun maybeAutoCheck(app: Context) {
+    internal fun maybeAutoCheck(app: Context) {
         if (!Prefs.on(Prefs.AUTO_UPDATE)) return
-        if (Session.state == Session.CONNECTING) {
-            main.postDelayed({ maybeAutoCheck(app) }, 60_000L)
+        // 正在连接、投屏中或车辆行驶中不发后台 HTTPS 检查，避免与无线热点或行车链路争抢资源
+        if (Session.state == Session.CONNECTING || Session.state == Session.CONNECTED || Car.speed > 0) {
+            main.postDelayed({ maybeAutoCheck(app) }, if (Session.state == Session.CONNECTING) 60_000L else 300_000L)
             return
         }
         if (!UpdateStore.shouldAutoCheck(app)) return
@@ -245,22 +266,25 @@ object Updater {
                     apkFile,
                     cancel,
                     opener,
+                    activeConn,
                 ) { written, total ->
-                    downloadedBytes = written
-                    if (total != null && total > 0L) totalBytes = total
                     val pct = if (total != null && total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else -1
                     val now = System.currentTimeMillis()
                     if (pct != lastPct || now - lastNotifyMs >= 250L) {
                         lastPct = pct
                         lastNotifyMs = now
-                        progress = pct
-                        notifyChanged()
+                        postIfCurrent(gen) {
+                            downloadedBytes = written
+                            if (total != null && total > 0L) totalBytes = total
+                            progress = pct
+                        }
                     }
                 }
-                if (cancel.get()) throw DownloadCancelledException()
-                stage = UpdateStage.VERIFYING
-                message = "正在校验 SHA-256 与应用签名..."
-                notifyChanged()
+                if (cancel.get() || gen != generation.get()) throw DownloadCancelledException()
+                postIfCurrent(gen) {
+                    stage = UpdateStage.VERIFYING
+                    message = "正在校验 SHA-256 与应用签名..."
+                }
                 UpdateInstaller.verifyApk(app, apkFile, expectedSha)
             }
             main.post {
@@ -300,6 +324,7 @@ object Updater {
 
     fun cancelDownload() {
         cancelFlag.set(true)
+        abortActiveConn()
         if (stage == UpdateStage.DOWNLOADING) {
             message = "正在取消..."
             notifyChanged()
@@ -339,6 +364,7 @@ object Updater {
         if (stage == UpdateStage.INSTALLING) return
         if (UpdateStore.channel(context) == channel) return
         cancelFlag.set(true)
+        abortActiveConn()
         generation.incrementAndGet()
         discardFile()
         UpdateStore.saveChannel(context, channel)
@@ -352,6 +378,7 @@ object Updater {
     fun setCustomSource(context: Context, source: String) {
         if (stage == UpdateStage.INSTALLING) return
         cancelFlag.set(true)
+        abortActiveConn()
         generation.incrementAndGet()
         discardFile()
         UpdateStore.saveCustomSource(context, source)
@@ -372,19 +399,35 @@ object Updater {
     }
 
     fun installRoot(context: Context, rebootAfter: Boolean) {
+        if (stage == UpdateStage.INSTALLING) return
         val v = verified ?: return
+        if (rebootAfter && Car.speed > 0) {
+            message = "行车中禁止重启车机，请安全停车后再安装"
+            notifyChanged()
+            return
+        }
         val app = context.applicationContext
+        cancelFlag.set(true)
+        abortActiveConn()
+        val gen = generation.incrementAndGet()
         stage = UpdateStage.INSTALLING
         message = if (rebootAfter) "正在静默安装，完成后将自动重启车机..." else "正在静默安装，请稍候..."
         notifyChanged()
-        Thread({
-            if (Session.state == Session.CONNECTED || Session.state == Session.CONNECTING) {
+        // Link.disconnect() 会同步回调 MainActivity.onSession 动 UI，必须在主线程调用，绝不能放进后台线程
+        val needWait = Session.state == Session.CONNECTED || Session.state == Session.CONNECTING
+        if (needWait) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
                 Link.disconnect()
-                runCatching { Thread.sleep(400L) }
+            } else {
+                main.post { Link.disconnect() }
             }
+        }
+        Thread({
+            if (needWait) runCatching { Thread.sleep(400L) }
             val err = UpdateInstaller.installWithRoot(app, v.file, rebootAfter)
             if (err != null) {
                 main.post {
+                    if (gen != generation.get()) return@post
                     stage = UpdateStage.READY
                     message = err
                     notifyChanged()
@@ -392,7 +435,7 @@ object Updater {
             } else {
                 // 若 25 秒后进程仍存活，说明 pm install 未替换成功：读取日志反馈给用户
                 main.postDelayed({
-                    if (stage != UpdateStage.INSTALLING) return@postDelayed
+                    if (gen != generation.get() || stage != UpdateStage.INSTALLING) return@postDelayed
                     val logFile = File(app.filesDir, "update/install.log")
                     val detail = runCatching {
                         if (logFile.isFile) logFile.readText().trim().lineSequence().lastOrNull().orEmpty() else ""
@@ -408,17 +451,29 @@ object Updater {
         }
     }
 
-    fun discardFile() {
-        downloadDir?.let { UpdateDownloadCache.release(it, delete = true) }
+    fun discardFile(asyncDelete: Boolean = true) {
+        val old = downloadDir
         downloadDir = null
         verified = null
+        if (old != null) {
+            if (asyncDelete && Looper.myLooper() == Looper.getMainLooper()) {
+                UpdateDownloadCache.release(old, delete = false)
+                Thread({ runCatching { old.deleteRecursively() } }, "update-del").apply {
+                    isDaemon = true
+                    start()
+                }
+            } else {
+                UpdateDownloadCache.release(old, delete = true)
+            }
+        }
     }
 
     /** 测试重置用。 */
     internal fun resetForTest() {
         cancelFlag.set(true)
+        abortActiveConn()
         generation.incrementAndGet()
-        discardFile()
+        discardFile(asyncDelete = false)
         stage = UpdateStage.IDLE
         release = null
         available = null

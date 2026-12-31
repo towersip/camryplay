@@ -89,7 +89,8 @@ class Timeline(ctx: Context) : View(ctx) {
                 }
             }
         }
-        expected = if (known) s.prev[s.stage] else 1500
+        val idx = s.stage.coerceIn(0, N - 1)
+        expected = (if (known) s.prev[idx] else 1500).coerceAtLeast(1)
         invalidate()
     }
 

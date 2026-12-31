@@ -14,6 +14,7 @@ import java.net.URL
 import java.net.URLConnection
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
 
@@ -64,6 +65,7 @@ object UpdateClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_TEXT_BYTES = 4 * 1024 * 1024
+    private const val MAX_APK_BYTES = 64L * 1024L * 1024L
     private const val MAX_REDIRECTS = 5
     private const val BUFFER_BYTES = 64 * 1024
 
@@ -92,19 +94,20 @@ object UpdateClient {
         if (raw.startsWith("github:", ignoreCase = true)) {
             return githubEndpoint(raw.substringAfter(':').trim(), channel)
         }
+        val allowHttp = raw.startsWith("http://", ignoreCase = true)
+        val isHttpOrHttps = allowHttp || raw.startsWith("https://", ignoreCase = true)
+        // 支持直接指向静态 JSON 清单（包括托管在 github.com/.../latest.json 的静态文件），需先于 github.com 仓库规则匹配
+        if (isHttpOrHttps && raw.substringBefore('?').endsWith(".json", ignoreCase = true)) {
+            return Endpoint(url = raw, allowHttp = allowHttp, label = "自定义清单")
+        }
         if (raw.startsWith("https://github.com/", ignoreCase = true) ||
             raw.startsWith("http://github.com/", ignoreCase = true)
         ) {
             val repo = raw.substringAfter("github.com/").trim('/').split('/').take(2).joinToString("/")
             if (repo.contains('/')) return githubEndpoint(repo, channel)
         }
-        val allowHttp = raw.startsWith("http://", ignoreCase = true)
-        if (!allowHttp && !raw.startsWith("https://", ignoreCase = true)) {
+        if (!isHttpOrHttps) {
             throw IllegalArgumentException("更新源地址需以 https://、http:// 或 github: 开头")
-        }
-        // 支持直接指向静态 JSON 清单（例如 https://host/latest.json）或 DiPlay 更新服务根地址
-        if (raw.substringBefore('?').endsWith(".json", ignoreCase = true)) {
-            return Endpoint(url = raw, allowHttp = allowHttp, label = "自定义清单")
         }
         val base = raw.trimEnd('/')
         val idParam = if (clientId.isNotBlank()) "?id=${URLEncoder.encode(clientId, "UTF-8")}" else ""
@@ -169,14 +172,15 @@ object UpdateClient {
         destination: File,
         cancelled: AtomicBoolean,
         openConnection: (URL) -> URLConnection = { it.openConnection() },
+        activeConn: AtomicReference<HttpURLConnection?>? = null,
         onProgress: (written: Long, total: Long?) -> Unit,
     ) {
         try {
-            download(primaryUrl, destination, cancelled, openConnection, onProgress)
+            download(primaryUrl, destination, cancelled, openConnection, activeConn, onProgress)
         } catch (primaryErr: Exception) {
             if (primaryErr is DownloadCancelledException || cancelled.get()) throw primaryErr
             if (fallbackUrl.isNullOrBlank() || fallbackUrl == primaryUrl) throw primaryErr
-            download(fallbackUrl, destination, cancelled, openConnection, onProgress)
+            download(fallbackUrl, destination, cancelled, openConnection, activeConn, onProgress)
         }
     }
 
@@ -185,14 +189,21 @@ object UpdateClient {
         destination: File,
         cancelled: AtomicBoolean = AtomicBoolean(false),
         openConnection: (URL) -> URLConnection = { it.openConnection() },
+        activeConn: AtomicReference<HttpURLConnection?>? = null,
         onProgress: (written: Long, total: Long?) -> Unit,
     ) {
+        if (cancelled.get()) throw DownloadCancelledException()
         destination.parentFile?.mkdirs()
-        val conn = openFollowingRedirects(url, "*/*", openConnection)
+        val conn = openFollowingRedirects(url, "*/*", openConnection, identity = true, activeConn = activeConn)
+        activeConn?.set(conn)
         try {
+            if (cancelled.get()) throw DownloadCancelledException()
             val code = conn.responseCode
             if (code !in 200..299) throw HttpStatusException(code, "下载失败 (HTTP $code)")
             val total = conn.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+            if (total != null && total > MAX_APK_BYTES) {
+                throw IOException("安装包体积超过 64 MB 限制")
+            }
             var written = 0L
             conn.inputStream.use { input ->
                 destination.outputStream().use { output ->
@@ -201,8 +212,11 @@ object UpdateClient {
                         if (cancelled.get()) throw DownloadCancelledException()
                         val read = input.read(buffer)
                         if (read < 0) break
-                        output.write(buffer, 0, read)
                         written += read
+                        if (written > MAX_APK_BYTES) {
+                            throw IOException("安装包体积超过 64 MB 限制")
+                        }
+                        output.write(buffer, 0, read)
                         onProgress(written, total)
                     }
                 }
@@ -212,8 +226,10 @@ object UpdateClient {
             }
         } catch (t: Throwable) {
             destination.delete()
+            if (cancelled.get() && t !is DownloadCancelledException) throw DownloadCancelledException()
             throw t
         } finally {
+            activeConn?.compareAndSet(conn, null)
             conn.disconnect()
         }
     }
@@ -222,26 +238,37 @@ object UpdateClient {
         startUrl: String,
         accept: String,
         openConnection: (URL) -> URLConnection,
+        identity: Boolean = false,
+        activeConn: AtomicReference<HttpURLConnection?>? = null,
     ): HttpURLConnection {
         val allowHttp = startUrl.startsWith("http://", ignoreCase = true)
         var current = URL(startUrl)
         for (hop in 0..MAX_REDIRECTS) {
             val conn = openConnection(current) as? HttpURLConnection
                 ?: throw IOException("无法建立 HTTP 连接")
+            activeConn?.set(conn)
             conn.instanceFollowRedirects = false
             conn.requestMethod = "GET"
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
             conn.useCaches = false
             conn.setRequestProperty("Accept", accept)
+            if (identity) conn.setRequestProperty("Accept-Encoding", "identity")
             conn.setRequestProperty("User-Agent", userAgent())
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (t: Throwable) {
+                activeConn?.compareAndSet(conn, null)
+                conn.disconnect()
+                throw t
+            }
             if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                 code == HttpURLConnection.HTTP_MOVED_TEMP ||
                 code == HttpURLConnection.HTTP_SEE_OTHER ||
                 code == 307 || code == 308
             ) {
                 val loc = conn.getHeaderField("Location")
+                activeConn?.compareAndSet(conn, null)
                 conn.disconnect()
                 if (loc.isNullOrBlank()) throw IOException("重定向缺少目标地址")
                 val next = URL(current, loc)

@@ -47,6 +47,15 @@ JNIEXPORT jstring JNICALL Java_com_camry_play_carplay_Opus_open0(JNIEnv *env, jc
     NEED(f_decode, "opus_decode");
     NEED(f_dec_destroy, "opus_decoder_destroy");
 #undef NEED
+    if (missing) {
+        f_enc_create = NULL;
+        f_encode = NULL;
+        f_enc_ctl = NULL;
+        f_enc_destroy = NULL;
+        f_dec_create = NULL;
+        f_decode = NULL;
+        f_dec_destroy = NULL;
+    }
     return missing ? (*env)->NewStringUTF(env, missing) : NULL;
 }
 
@@ -56,7 +65,10 @@ JNIEXPORT jlong JNICALL Java_com_camry_play_carplay_Opus_encoderNew(JNIEnv *env,
     if (!f_enc_create) return 0;
     int error = 0;
     void *enc = f_enc_create(rate, 1, APPLICATION_VOIP, &error);
-    if (!enc || error) return 0;
+    if (!enc || error) {
+        if (enc && f_enc_destroy) f_enc_destroy(enc);
+        return 0;
+    }
     f_enc_ctl(enc, SET_BITRATE, (int32_t)bitrate);
     /* i.MX6 ARMv7 降复杂度（默认 9~10 改 4）显著减少每包编码耗时，同时开启语音信号优化与抗无线丢包 FEC */
     f_enc_ctl(enc, SET_COMPLEXITY, (int32_t)4);
@@ -68,14 +80,14 @@ JNIEXPORT jlong JNICALL Java_com_camry_play_carplay_Opus_encoderNew(JNIEnv *env,
 
 JNIEXPORT void JNICALL Java_com_camry_play_carplay_Opus_encoderFree(JNIEnv *env, jclass c, jlong h) {
     (void)env, (void)c;
-    if (h) f_enc_destroy((void *)(intptr_t)h);
+    if (h && f_enc_destroy) f_enc_destroy((void *)(intptr_t)h);
 }
 
 /* 把 pcm 里前 samples 个采样编成一个包，写到 out[off, off+max)。返回包的长度，失败返回负数。 */
 JNIEXPORT jint JNICALL Java_com_camry_play_carplay_Opus_encode(JNIEnv *env, jclass c, jlong h, jshortArray pcm, jint samples,
                                                                jbyteArray out, jint off, jint max) {
     (void)c;
-    if (!h || samples <= 0 || off < 0 || max <= 0) return -1;
+    if (!h || !f_encode || !pcm || !out || samples <= 0 || off < 0 || max <= 0) return -1;
     if ((*env)->GetArrayLength(env, pcm) < samples || (jlong)off + max > (*env)->GetArrayLength(env, out)) return -1;
     jshort *in = (*env)->GetPrimitiveArrayCritical(env, pcm, NULL);
     if (!in) return -1;
@@ -95,19 +107,23 @@ JNIEXPORT jlong JNICALL Java_com_camry_play_carplay_Opus_decoderNew(JNIEnv *env,
     if (!f_dec_create) return 0;
     int error = 0;
     void *dec = f_dec_create(rate, 1, &error);
-    return !dec || error ? 0 : (jlong)(intptr_t)dec;
+    if (!dec || error) {
+        if (dec && f_dec_destroy) f_dec_destroy(dec);
+        return 0;
+    }
+    return (jlong)(intptr_t)dec;
 }
 
 JNIEXPORT void JNICALL Java_com_camry_play_carplay_Opus_decoderFree(JNIEnv *env, jclass c, jlong h) {
     (void)env, (void)c;
-    if (h) f_dec_destroy((void *)(intptr_t)h);
+    if (h && f_dec_destroy) f_dec_destroy((void *)(intptr_t)h);
 }
 
 /* 把 data[off, off+len) 这一个包解到 pcm 里（最多解 pcm 的长度那么多采样）。返回采样数，失败返回负数。 */
 JNIEXPORT jint JNICALL Java_com_camry_play_carplay_Opus_decode(JNIEnv *env, jclass c, jlong h, jbyteArray data, jint off, jint len,
                                                                jshortArray pcm) {
     (void)c;
-    if (!h || off < 0 || len <= 0 || (jlong)off + len > (*env)->GetArrayLength(env, data)) return -1;
+    if (!h || !f_decode || !data || !pcm || off < 0 || len <= 0 || (jlong)off + len > (*env)->GetArrayLength(env, data)) return -1;
     jint room = (*env)->GetArrayLength(env, pcm);
     jbyte *in = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
     if (!in) return -1;

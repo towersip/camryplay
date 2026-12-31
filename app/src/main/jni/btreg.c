@@ -269,9 +269,14 @@ static const char *call(pid_t tid, uint32_t fn, uint32_t a, uint32_t b) {
     for (;;) {
         int status = wait_stop(tid);
         if (status < 0) {
-            /* 5 秒还没回来（多半是在等别的线程手里的锁）：叫停它，不等了。它没拿到锁，放回去没有后果 */
+            /* 5 秒还没回来（多半是在等别的线程手里的锁）：叫停它，不等了。设 2 秒兜底超时并确保 DETACH，绝不拖死蓝牙服务 */
             problem = "登记函数没有返回";
-            if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) < 0 || wait_stop(tid) < 0) return "蓝牙服务停不下来";
+            alarm(2);
+            if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) < 0 || wait_stop(tid) < 0) {
+                alarm(0);
+                ptrace(PTRACE_DETACH, tid, 0, 0);
+                return "蓝牙服务停不下来";
+            }
             break;
         }
         int sig = WSTOPSIG(status);

@@ -177,7 +177,12 @@ internal object Wired {
     @Volatile
     private var worker: Handler? = null
     private var session: Iap2Session? = null
+    @Volatile
     private var peer: LocalSocket? = null
+    @Volatile
+    private var activeServer: LocalServerSocket? = null
+    @Volatile
+    private var activeHolder: LocalSocket? = null
     private var address = ""
 
     /**
@@ -241,11 +246,12 @@ internal object Wired {
             h.post { ready = false }
             try {
                 run(sock, mode, h)
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 // 助手做完就挂断，结论它已经说过了
                 Logs.v { "有线助手挂断：${e.message}" }
             } finally {
                 h.post { end() }
+                worker = null
                 t.quitSafely()
                 sock.delete()
                 main.post {
@@ -297,9 +303,17 @@ internal object Wired {
         again = false
         unwait()
         worker?.post { end() }
-        try {
-            peer?.shutdownOutput()
-        } catch (e: IOException) {
+        val p = peer
+        if (p != null) {
+            try {
+                p.shutdownOutput()
+            } catch (_: IOException) {
+            }
+        } else {
+            // 助手还没连上 wired.sock 时也要打断 server.accept()，避免永远卡在 running = true
+            runCatching { activeHolder?.shutdownInput() }
+            runCatching { activeServer?.close() }
+            runCatching { activeHolder?.close() }
         }
     }
 
@@ -361,13 +375,25 @@ internal object Wired {
         val holder = LocalSocket()
         holder.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
         val server = LocalServerSocket(holder.fileDescriptor)
+        activeHolder = holder
+        activeServer = server
+        val acceptWatchdog = Runnable {
+            if (peer == null) {
+                show("※ 助手未响应|10 秒内未连上车机服务，已取消等待")
+                runCatching { holder.shutdownInput() }
+                runCatching { server.close() }
+                runCatching { holder.close() }
+            }
+        }
         try {
             // 助手自己崩了，后面那条 restore 兜底；auto 自己有父进程兜底
             val then = if (mode == "auto") "" else "; $BIN restore $RUN"
             val problem = Root.run("( $BIN $mode $RUN$then ) > /dev/null 2>&1 &")
             if (problem != null) return show("※ 起不来|$problem")
+            h.postDelayed(acceptWatchdog, 10_000L)
             server.accept().use { c ->
                 peer = c
+                h.removeCallbacks(acceptWatchdog)
                 val input = DataInputStream(c.inputStream.buffered(4096))
                 var since = 0L
                 while (true) {
@@ -377,7 +403,7 @@ internal object Wired {
                     input.readFully(b)
                     when (type.toChar()) {
                         'L' -> show(String(b))
-                        'P' -> {
+                        'P' -> if (b.isNotEmpty()) {
                             val n = b[0].toInt()
                             reach(n)
                             // 开始切换了
@@ -394,7 +420,7 @@ internal object Wired {
                         }
                         // 线拔了网络上没有动静。口子还原还要几秒，不等它
                         'G' -> main.post { Cast.disconnect("有线断开了") }
-                        'H' -> main.post {
+                        'H' -> if (b.isNotEmpty()) main.post {
                             there = b[0].toInt() != 0
                             left(there)
                         }
@@ -407,7 +433,7 @@ internal object Wired {
                             session?.hotspot(true, SystemClock.uptimeMillis())
                             arm()
                         }
-                        'E' -> h.post { if (b[0].toInt() != 0) begin(c) else end() }
+                        'E' -> if (b.isNotEmpty()) h.post { if (b[0].toInt() != 0) begin(c) else end() }
                         'I' -> h.post {
                             session?.onBytes(b, 0, b.size, SystemClock.uptimeMillis())
                             arm()
@@ -416,9 +442,12 @@ internal object Wired {
                 }
             }
         } finally {
+            h.removeCallbacks(acceptWatchdog)
             peer = null
-            server.close()
-            holder.close()
+            activeServer = null
+            activeHolder = null
+            runCatching { server.close() }
+            runCatching { holder.close() }
         }
     }
 

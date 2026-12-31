@@ -27,6 +27,7 @@ import com.camry.play.Video
 import com.camry.play.carplay.TouchReport
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 // ---------------------------------------------------------------- 切换手机
 
@@ -149,8 +150,8 @@ fun exportSheet(a: MainActivity): View {
     val look = Runnable {
         Thread({
             val joined = Hotspot.occupied()
-            code.post { show(joined) }
-        }, "export-look").start()
+            code.post { if (code.isAttachedToWindow) show(joined) }
+        }, "export-look").apply { isDaemon = true }.start()
     }
 
     val top = a.row(40, Gravity.FILL_VERTICAL)
@@ -160,12 +161,18 @@ fun exportSheet(a: MainActivity): View {
     body.add(top, MATCH, WRAP)
     val foot = a.row(16)
     val note = a.label("", 20, c.mu)
+    val saving = AtomicBoolean(false)
     foot.add(a.btn("保存日志", R.drawable.ic_export, Btn.CTL2) {
+        if (!saving.compareAndSet(false, true)) return@btn
         note.text = "正在保存"
         Thread({
-            val msg = saveLog(a)
-            note.post { note.text = msg }
-        }, "export").start()
+            val msg = try {
+                saveLog(a)
+            } finally {
+                saving.set(false)
+            }
+            note.post { if (note.isAttachedToWindow) note.text = msg }
+        }, "export").apply { isDaemon = true }.start()
     }, WRAP, 64)
     foot.add(note, 0, WRAP, 1f)
     foot.add(a.btn("完成", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 64).setPadding(a.dp(48), 0, a.dp(48), 0)
@@ -213,8 +220,13 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
     /** 上一次往外转的移动是什么时候的。 */
     private var movedAt = 0L
 
-    /** 投屏画面是不是露在最上面。不是的时候不收触摸。 */
+    /** 投屏画面是不是露在最上面。不是的时候不收触摸，切走时立刻释放残留触点。 */
     var active = false
+        set(v) {
+            if (field == v) return
+            field = v
+            if (!v) resetTouch()
+        }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -225,6 +237,24 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
         addView(v, LayoutParams(MATCH, MATCH))
     }
 
+    /** 清空三指手势并向手机发送全部抬起，防止隐藏、失焦或取消后残留幽灵触点。 */
+    fun resetTouch() {
+        gesture.reset()
+        blocked = false
+        movedAt = 0L
+        if (report.releaseAll()) send()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) resetTouch()
+    }
+
+    override fun onDetachedFromWindow() {
+        resetTouch()
+        super.onDetachedFromWindow()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) = Video.surface(holder.surface)
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
     override fun surfaceDestroyed(holder: SurfaceHolder) = Video.surface(null)
@@ -232,10 +262,27 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         if (!active) return false
         val action = e.actionMasked
-        // 系统默认把移动攒到下一次刷新才给，每次都要约一回刷新信号；我们不画东西，来了就转走。隔得太近的不要，免得发得太多
-        if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e)
-        if (action != MotionEvent.ACTION_MOVE) movedAt = 0 else if (e.eventTime - movedAt < 10) return true else movedAt = e.eventTime
+        if (action == MotionEvent.ACTION_CANCEL) {
+            resetTouch()
+            return true
+        }
+        // 新一轮手势开始：无条件清掉可能残留的屏蔽态和孤儿触点，确保单指点击永不被卡死
+        if (action == MotionEvent.ACTION_DOWN) {
+            blocked = false
+            gesture.reset()
+            if (report.releaseAll()) send()
+            // 系统默认把移动攒到下一次刷新才给，每次都要约一回刷新信号；我们不画东西，来了就转走。隔得太近的不要，免得发得太多
+            requestUnbufferedDispatch(e)
+        }
+        if (action != MotionEvent.ACTION_MOVE) {
+            movedAt = 0
+        } else {
+            val dt = e.eventTime - movedAt
+            if (dt in 0 until 10) return true
+            movedAt = e.eventTime
+        }
         val n = e.pointerCount
+        if (n <= 0) return true
         var y = 0f
         for (i in 0 until n) y += e.getY(i)
         if (gesture.onTouch(action, n, y / n)) onQuick()
@@ -245,7 +292,10 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
             if (report.releaseAll()) send()
         }
         if (blocked) {
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) blocked = false
+            if (action == MotionEvent.ACTION_UP) {
+                blocked = false
+                gesture.reset()
+            }
             return true
         }
         val w = width
@@ -254,7 +304,7 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
         val lifted = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
         var changed = false
         for (i in 0 until n) {
-            val down = action != MotionEvent.ACTION_CANCEL && i != lifted
+            val down = i != lifted
             val px = (e.getX(i) * Video.WIDTH / w).toInt().coerceIn(0, Video.WIDTH - 1)
             val py = (e.getY(i) * Video.HEIGHT / h).toInt().coerceIn(0, Video.HEIGHT - 1)
             if (report.set(e.getPointerId(i), down, px, py)) changed = true
@@ -338,5 +388,6 @@ fun quickSheet(a: MainActivity): View {
     foot.add(off, WRAP, 64)
     sheet.add(foot, MATCH, WRAP, mt = 18)
     f.put(sheet, MATCH, WRAP, Gravity.TOP, ml = 28, mt = 14, mr = 28)
+    f.whileAttached({}, { off.removeCallbacks(disarm) })
     return f
 }

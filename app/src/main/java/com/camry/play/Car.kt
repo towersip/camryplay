@@ -221,8 +221,9 @@ object Car : HudFeed.Out {
 
         if (!meter) meterState = attempt("meter", "仪表类库") {
             p.openMeter()
+            val mapName = if (p.amap()) "高德" else "腾讯"
             meter = true
-            "+已接上，地图是${if (p.amap()) "高德" else "腾讯"}"
+            "+已接上，地图是$mapName"
         }
         // 接不上不影响别的，只是箭头被原厂盖掉时不会补发
         if (meter && !meterAsks) attempt("meterAsks", "仪表回调") {
@@ -238,7 +239,10 @@ object Car : HudFeed.Out {
 
         if (sourceState[0] != '+') sourceState = attempt("source", "音源类库") {
             p.openSource(fromCar)
-            p.giveMic(app.packageName)        // 上次在录音时进程死了的话，麦克风还记在我们名下
+            try {
+                p.giveMic(app.packageName)        // 上次在录音时进程死了的话，麦克风还记在我们名下
+            } catch (_: Throwable) {
+            }
             "+已接上"
         }
 
@@ -341,36 +345,51 @@ object Car : HudFeed.Out {
     /**
      * 手机导航期间（而且指南针开关开着）让仪表的指南针跟着车头转。每次导航信息变了都会叫，没变化就立刻返回。
      * 只在这期间收 GPS 和陀螺仪。结束时把方向作废：不再更新的指针会指错，不如交还原厂。
+     * 所有状态切换统一在 car 线程内串行执行，避免快速重连时 follow/unfollow 乱序导致 GPS/陀螺仪泄漏。
      */
     fun compass(on: Boolean) {
         val h = car ?: return
-        if (on == following) return
-        following = on
-        h.post { if (on) follow() else unfollow() }
+        h.post {
+            if (on == following) return@post
+            if (on) follow() else unfollow()
+        }
     }
 
     @SuppressLint("MissingPermission")        // 目标版本 22，安装时就给了
     private fun follow() {
+        val loc = locations ?: return
         try {
-            locations?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, onFix, Looper.myLooper())
-        } catch (e: Exception) {
+            loc.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, onFix, Looper.myLooper())
+            following = true
+        } catch (e: Throwable) {
             Logs.warn("指南针用不了：${e.message ?: e.javaClass.simpleName}")
             return
         }
         // 接不上不影响别的，只是指针 1 秒才动一次
         val looper = Looper.myLooper() ?: return
         attempt("gyro", "陀螺仪类库") {
+            pioneer?.closeGyro()
             pioneer?.openGyro(fromCar, looper)
             "+已接上"
         }
     }
 
     private fun unfollow() {
-        locations?.removeUpdates(onFix)
-        pioneer?.closeGyro()
+        following = false
+        try {
+            locations?.removeUpdates(onFix)
+        } catch (e: Throwable) {
+            Logs.warn("停止 GPS 指南针失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        try {
+            pioneer?.closeGyro()
+        } catch (e: Throwable) {
+            Logs.warn("停止陀螺仪失败：${e.message ?: e.javaClass.simpleName}")
+        }
         val sent = heading.dir >= 0
         heading.reset()
-        if (sent) clearTurn(::turnResult)
+        // 若正在显示 HUD 转向箭头，用 sendNavi() 保留箭头、只清指南针方向，避免误擦当前转向提示
+        if (sent) sendNavi()
     }
 
     /** 把现在该有的重发一遍：有箭头就连箭头带方向，没有就只发方向，仪表上别人留下的箭头会清掉。 */
@@ -393,12 +412,21 @@ object Car : HudFeed.Out {
         }
     }
 
+    /** 正在从车机读回「导航混音」状态：此时同步回 Prefs 不再反向触发 writeDuck 形成死循环。 */
+    @Volatile
+    private var syncingDuck = false
+
     /** 让「播报降音」开关跟车机的「导航混音」一致，变了才叫 [changed]。都在主线程上。 */
     fun readDuck(changed: () -> Unit) = onCar(null) { p ->
         val now = p.duck()
         main.post {
             if ((now == 0 || now == 1) && Prefs[Prefs.DUCK] != now) {
-                Prefs[Prefs.DUCK] = now
+                syncingDuck = true
+                try {
+                    Prefs[Prefs.DUCK] = now
+                } finally {
+                    syncingDuck = false
+                }
                 changed()
             }
         }
@@ -407,6 +435,7 @@ object Car : HudFeed.Out {
 
     /** 开关动了，改车机的「导航混音」。没改成就照实际情况拨回去，叫 [failed]。 */
     fun writeDuck(failed: () -> Unit) {
+        if (syncingDuck) return
         val on = Prefs.on(Prefs.DUCK)
         onCar({
             if (it == null) Logs.core("车机的导航混音：${if (on) "音乐衰减输出" else "直混"}")

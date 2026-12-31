@@ -79,10 +79,11 @@ object UpdateInstaller {
         }.getOrNull()
         val curSigs = current?.signatures
         val newSigs = archive.signatures
-        if (!curSigs.isNullOrEmpty()) {
-            if (newSigs.isNullOrEmpty() || !sameSignatures(curSigs, newSigs)) {
-                throw IOException("签名证书与当前版本不一致（官方版与自编译版不可直接覆盖），需同签名包或卸载后重装")
-            }
+        if (curSigs.isNullOrEmpty()) {
+            throw IOException("无法读取当前应用签名，已拒绝安装以保障安全")
+        }
+        if (newSigs.isNullOrEmpty() || !sameSignatures(curSigs, newSigs)) {
+            throw IOException("签名证书与当前版本不一致（官方版与自编译版不可直接覆盖），需同签名包或卸载后重装")
         }
         val exported = exportCopy(context, apkFile)
         return VerifiedApk(

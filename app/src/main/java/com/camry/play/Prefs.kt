@@ -48,7 +48,7 @@ object Prefs {
     val SPEEDS = intArrayOf(30, 60, 100)
 
     private lateinit var sp: SharedPreferences
-    private val listeners = ArrayList<(Pref) -> Unit>()
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<(Pref) -> Unit>()
 
     fun init(context: Context) {
         sp = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -61,7 +61,7 @@ object Prefs {
     operator fun set(p: Pref, v: Int) {
         if (get(p) == v) return
         sp.edit().putInt(p.key, v).apply()
-        for (i in listeners.indices) listeners[i](p)
+        for (l in listeners) l(p)
     }
 
     /** 一段要长期记住的文字（热点名、密码）。第一次用时由 [make] 生成并存下来。 */
@@ -104,7 +104,7 @@ object Prefs {
 
     /** 只在主线程调用。 */
     fun listen(l: (Pref) -> Unit) {
-        listeners.add(l)
+        listeners.addIfAbsent(l)
     }
 
     fun unlisten(l: (Pref) -> Unit) {

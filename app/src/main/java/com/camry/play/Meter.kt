@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.io.IOException
+import java.util.ArrayDeque
 
 /**
  * 投屏时改原厂程序的内存，让仪表照我们的显示。两件事各有开关，互不相干，下面先说媒体页，再说导航。
@@ -34,6 +35,8 @@ internal object Meter {
     @Volatile var state = "?没有改"; private set
 
     private val main = Handler(Looper.getMainLooper())
+    private val queue = ArrayDeque<(String?) -> Unit>()
+    private var running = false
     private lateinit var app: Context
     @Volatile private var casting = false
     @Volatile private var testing = false
@@ -69,11 +72,34 @@ internal object Meter {
     }
 
     private fun sync(done: (String?) -> Unit) {
+        val start = synchronized(queue) {
+            queue.addLast(done)
+            if (running) false else {
+                running = true
+                true
+            }
+        }
+        if (!start) return
         Thread({
-            navi()
-            val problem = settle()
-            main.post { done(problem) }
-        }, "meter").start()
+            var finished = false
+            try {
+                while (true) {
+                    val cb = synchronized(queue) {
+                        if (queue.isEmpty()) {
+                            running = false
+                            finished = true
+                            return@Thread
+                        }
+                        queue.removeFirst()
+                    }
+                    navi()
+                    val problem = settle()
+                    main.post { cb(problem) }
+                }
+            } finally {
+                if (!finished) synchronized(queue) { running = false }
+            }
+        }, "meter").apply { isDaemon = true }.start()
     }
 
     /** 让仪表服务变成现在该有的样子。null 是成了或者不用动，否则是原因。 */

@@ -290,6 +290,7 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
                 t.setPadding(ctx.dp(16), 0, ctx.dp(16), 0)
             }
             t.setOnClickListener {
+                if (!isEnabled) return@setOnClickListener
                 if (this.sel != i) {
                     this.sel = i
                     onSel(i)
@@ -298,6 +299,11 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
             addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(40)))
         }
         paint()
+    }
+
+    override fun setEnabled(enabled: Boolean) {
+        super.setEnabled(enabled)
+        for (i in 0 until childCount) getChildAt(i).isEnabled = enabled
     }
 
     private fun paint() {

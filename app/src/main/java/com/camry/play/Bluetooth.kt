@@ -240,32 +240,37 @@ internal object Bluetooth : IBinder.DeathRecipient {
     private val notify = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             if (code < 1 || code > 17) return super.onTransact(code, data, reply, flags)
-            data.enforceInterface(NOTIFY)
-            if (code == 17) return true                       // 它问串口连接结果要不要同步，不用答
-            val msg = data.readInt()
-            val n = IntArray(5)
-            var text = ""
-            var bytes: ByteArray? = null
-            when (code) {
-                1, 2, 3 -> for (i in 0 until code) n[i] = data.readInt()
-                4 -> for (i in 0 until 5) n[i] = data.readInt()
-                5 -> {
-                    n[0] = data.readInt()
-                    bytes = data.readStrongBinder()?.let { Shared.read(it) }
+            return try {
+                data.enforceInterface(NOTIFY)
+                if (code == 17) return true                       // 它问串口连接结果要不要同步，不用答
+                val msg = data.readInt()
+                val n = IntArray(5)
+                var text = ""
+                var bytes: ByteArray? = null
+                when (code) {
+                    1, 2, 3 -> for (i in 0 until code) n[i] = data.readInt()
+                    4 -> for (i in 0 until 5) n[i] = data.readInt()
+                    5 -> {
+                        n[0] = data.readInt()
+                        bytes = data.readStrongBinder()?.let { Shared.read(it) }
+                    }
+                    6 -> text = string8(data)
+                    7 -> {
+                        n[0] = data.readInt()
+                        text = string8(data)
+                    }
+                    16 -> {
+                        n[0] = data.readInt()
+                        bytes = data.createByteArray()
+                    }
+                    else -> return true                           // 电话本、通话这些，用不上
                 }
-                6 -> text = string8(data)
-                7 -> {
-                    n[0] = data.readInt()
-                    text = string8(data)
-                }
-                16 -> {
-                    n[0] = data.readInt()
-                    bytes = data.createByteArray()
-                }
-                else -> return true                           // 电话本、通话这些，用不上
+                bt?.post { event(msg, n, text, bytes) }
+                true
+            } catch (e: Throwable) {
+                Logs.warn("蓝牙回调解包异常（code=$code）：${e.message ?: e.javaClass.simpleName}")
+                true
             }
-            bt?.post { event(msg, n, text, bytes) }
-            return true
         }
     }
 
@@ -1228,17 +1233,23 @@ internal object Bluetooth : IBinder.DeathRecipient {
                 Logs.warn("蓝牙串口写不出去：${e.message}")
                 return
             }
-            sent.add(block)
             Logs.v { "蓝牙串口写 $len 字节：" + buf.take(minOf(len, 24)).joinToString("") { "%02x".format(it) } }
             val data = Parcel.obtain()
+            var ok = false
             try {
                 data.writeInterfaceToken(SERVICE)
                 data.writeInt(port)
                 data.writeStrongBinder(block)
-                s.transact(PORT_WRITE, data, null, IBinder.FLAG_ONEWAY)
-            } catch (e: RemoteException) {
+                ok = s.transact(PORT_WRITE, data, null, IBinder.FLAG_ONEWAY)
+            } catch (_: RemoteException) {
             } finally {
                 data.recycle()
+            }
+            if (ok) {
+                sent.add(block)
+                while (sent.size > 64) sent.poll()?.close()
+            } else {
+                block.close()
             }
         }
 

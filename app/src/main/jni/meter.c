@@ -23,6 +23,7 @@
 #if defined(__arm__)
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -136,17 +137,25 @@ static void release(void) {
     while (holding > 0) ptrace(PTRACE_DETACH, held[--holding], 0, 0);
 }
 
-/* 叫停一条线程。它这时正好收到信号的话放回去（信号照常给它），算没停成。 */
+/* 叫停一条线程。它这时正好收到信号的话放回去（信号照常给它），算没停成。任何失败路径都必须 DETACH，绝不让 MeterServer 残留挂起。 */
 static int hold(pid_t tid) {
     int status;
     if (holding == THREADS || ptrace(PTRACE_SEIZE, tid, 0, 0) < 0) return 0;
-    if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0 && waitpid(tid, &status, __WALL) == tid && WIFSTOPPED(status)) {
-        if (status >> 16 == PTRACE_EVENT_STOP) {
-            held[holding++] = tid;
-            return 1;
+    if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0) {
+        pid_t w;
+        do {
+            w = waitpid(tid, &status, __WALL);
+        } while (w < 0 && errno == EINTR);
+        if (w == tid && WIFSTOPPED(status)) {
+            if (status >> 16 == PTRACE_EVENT_STOP) {
+                held[holding++] = tid;
+                return 1;
+            }
+            ptrace(PTRACE_DETACH, tid, 0, WSTOPSIG(status));
+            return 0;
         }
-        ptrace(PTRACE_DETACH, tid, 0, WSTOPSIG(status));
     }
+    ptrace(PTRACE_DETACH, tid, 0, 0);
     return 0;
 }
 

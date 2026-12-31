@@ -115,6 +115,7 @@ jobs:
             --tests "com.camry.play.UpdateTest" \
             --tests "com.camry.play.Api25Test" \
             --tests "com.camry.play.ShareTest" \
+            --tests "com.camry.play.SafetyStressTest" \
             :app:assembleRelease \
             -PdebugPage=false \
             -PupdateChannel="${{ steps.meta.outputs.channel }}" \

@@ -504,13 +504,26 @@ object Hotspot {
         "-网卡没了"
     }
 
-    /** DHCP 程序退出了：这时那段 root 脚本正在把热点收掉。 */
+    /** DHCP 异常退出自动自愈的限频时间戳（每 30 秒最多自动拉起一次）。只在 hotspot 线程上用。 */
+    private var dhcpRecoveredAt = -30_000L
+
+    /** DHCP 程序退出了：统一转到 hotspot 线程处理，若系统 Wi-Fi 仍开启则自动尝试重建，避免行车中途热点永久失效。 */
     private fun dhcpGone() {
-        if (!up) return
-        up = false
-        state = "-已停"
-        dhcpState = "-DHCP 程序退出了"
-        failed("DHCP 程序退出了，热点已停")
+        val h = handler ?: return
+        h.post {
+            if (!up) return@post
+            up = false
+            started = false
+            state = "-已停"
+            dhcpState = "-DHCP 程序退出了"
+            failed("DHCP 程序退出了，热点已停")
+            val now = SystemClock.uptimeMillis()
+            if (now - dhcpRecoveredAt >= 30_000L) {
+                dhcpRecoveredAt = now
+                Logs.core("DHCP 异常退出，2 秒后自动尝试重建热点")
+                h.postDelayed(again, 2000L)
+            }
+        }
     }
 
     /** 这次起的热点换成 40 MHz 了没有。 */
@@ -625,7 +638,9 @@ class DhcpLink(private val path: File, private val onLease: (Lease) -> Unit, pri
     /** DHCP 程序连上来了。 */
     val ready = CountDownLatch(1)
 
+    @Volatile
     private var server: android.net.LocalServerSocket? = null
+    @Volatile
     private var holder: android.net.LocalSocket? = null
 
     @Volatile
@@ -664,13 +679,14 @@ class DhcpLink(private val path: File, private val onLease: (Lease) -> Unit, pri
         val srv = server ?: return
         server = null
         try {
-            // 先两头都停掉再关：读的那条线程正卡在读上，光 close 不会真的断开，DHCP 程序那头收不到挂断
-            peer?.shutdownInput()
-            peer?.shutdownOutput()
-            peer?.close()
-            srv.close()
-            holder?.close()
-        } catch (e: IOException) {
+            // 先两头都停掉再关：读或 accept 线程正卡着，光 close 可能叫不醒，DHCP 程序那头也收不到挂断
+            runCatching { peer?.shutdownInput() }
+            runCatching { peer?.shutdownOutput() }
+            runCatching { peer?.close() }
+            runCatching { holder?.shutdownInput() }
+            runCatching { srv.close() }
+            runCatching { holder?.close() }
+        } catch (_: Exception) {
         }
         peer = null
         holder = null

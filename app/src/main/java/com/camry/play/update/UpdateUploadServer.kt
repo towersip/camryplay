@@ -149,9 +149,10 @@ object UpdateUploadServer {
         val safeName = UpdateCatalog.sanitizeFileName(rawName)
             ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
             ?: "CamryPlay-upload.apk"
-        val dir = UpdateDownloadCache.begin(app)
-        val apkFile = File(dir, safeName)
+        var dir: File? = null
         try {
+            dir = UpdateDownloadCache.begin(app)
+            val apkFile = File(dir, safeName)
             apkFile.outputStream().use { fos ->
                 val buf = ByteArray(65536)
                 var remaining = length
@@ -175,7 +176,7 @@ object UpdateUploadServer {
             Logs.ok("已通过手机热点收到安装包：${apkFile.name} (${verified.versionName})")
             onUploaded?.invoke(dir, verified)
         } catch (e: Exception) {
-            UpdateDownloadCache.release(dir, delete = true)
+            dir?.let { UpdateDownloadCache.release(it, delete = true) }
             Logs.warn("手机上传安装包被拒绝：${e.message}")
             sendJsonError(out, "400 Bad Request", e.message ?: "安装包校验失败")
         }
