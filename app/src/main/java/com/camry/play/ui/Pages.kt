@@ -15,6 +15,8 @@ import com.camry.play.Prefs
 import com.camry.play.R
 import com.camry.play.Session
 import com.camry.play.WifiMode
+import com.camry.play.update.UpdateStage
+import com.camry.play.update.Updater
 
 // ---------------------------------------------------------------- 连接
 
@@ -62,7 +64,16 @@ fun connectPage(a: MainActivity): Page {
         title.text = TITLES[s.state]
         extra.removeAllViews()
         bottom.removeAllViews()
-        bottom.add(a.label("CamryPlay ${BuildConfig.VERSION_NAME}", 20, c.mu))
+        val avail = Updater.available
+        val verText = when {
+            Updater.stage == UpdateStage.READY -> "CamryPlay ${BuildConfig.VERSION_NAME} · 更新已就绪"
+            avail != null -> "CamryPlay ${BuildConfig.VERSION_NAME} · 有新版 ${avail.version}"
+            else -> "CamryPlay ${BuildConfig.VERSION_NAME}"
+        }
+        val verColor = if (avail != null || Updater.stage == UpdateStage.READY) c.ok else c.mu
+        val verLabel = a.label(verText, 20, verColor, if (avail != null || Updater.stage == UpdateStage.READY) 600 else 400)
+        verLabel.setOnClickListener { a.openOverlay(::updateSheet) }
+        bottom.add(verLabel)
         bottom.space()
         rNote.visibility = View.GONE
         right.visibility = View.VISIBLE
@@ -127,8 +138,8 @@ fun connectPage(a: MainActivity): Page {
     }
 
     val onSession = Runnable { refresh() }
-    body.whileAttached({ Session.listen(onSession); WifiMode.onChange = onSession; refresh() },
-        { Session.unlisten(onSession); WifiMode.onChange = null; body.removeCallbacks(tick); body.removeCallbacks(disarm) })
+    body.whileAttached({ Session.listen(onSession); Updater.listen(onSession); WifiMode.onChange = onSession; refresh() },
+        { Session.unlisten(onSession); Updater.unlisten(onSession); WifiMode.onChange = null; body.removeCallbacks(tick); body.removeCallbacks(disarm) })
 
     val two = a.row(10)
     two.add(a.btn("切换手机", R.drawable.ic_phone) { a.openOverlay(::phonesSheet) }, WRAP, 56)
@@ -224,6 +235,16 @@ fun basePage(a: MainActivity): Page = Page(a.col().apply {
     setting("停用爱趣听", "省处理器；卸载前先关", a.toggle(Prefs.NO_FLOW), h = h)
     setting("停用车机微信", "省处理器；卸载前先关", a.toggle(Prefs.NO_WECHAT), h = h)
     setting("屏蔽激活页", "上电不弹 4G 激活和实名页；需开机自启，卸载前先关", a.toggle(Prefs.NO_SIM_PAGE), h = h)
+    setting("自动检查更新", "有网时每 24 小时静默检查新版本，不自动下载", a.toggle(Prefs.AUTO_UPDATE), h = h)
+    val avail = Updater.available
+    val updateSub = when {
+        Updater.stage == UpdateStage.READY -> "已下载新版本，点击立即安装"
+        avail != null -> "发现新版本 ${avail.version}（当前 ${BuildConfig.VERSION_NAME}）"
+        else -> "当前版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"
+    }
+    setting("软件更新", updateSub, a.btn(if (avail != null || Updater.stage == UpdateStage.READY) "查看更新" else "检查更新", R.drawable.ic_update, if (avail != null || Updater.stage == UpdateStage.READY) Btn.PRI else Btn.CTL) {
+        a.openOverlay(::updateSheet)
+    }.apply { minimumHeight = a.dp(56) }, h = h)
 })
 
 /** 两列等宽的格子，每格一个 View。 */

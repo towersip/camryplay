@@ -1,6 +1,7 @@
 package com.camry.play
 
 import android.app.Application
+import com.camry.play.update.Updater
 import java.io.File
 
 class App : Application() {
@@ -22,5 +23,6 @@ class App : Application() {
         Bluetooth.start(this)
         SimPage.start()
         WifiMode.start()
+        Updater.start(this)
     }
 }

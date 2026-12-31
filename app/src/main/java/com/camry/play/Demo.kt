@@ -5,6 +5,7 @@ import android.os.SystemClock
 import com.camry.play.ui.exportSheet
 import com.camry.play.ui.phonesSheet
 import com.camry.play.ui.quickSheet
+import com.camry.play.ui.updateSheet
 
 /**
  * 只在调试版里用：没有车机和手机时，用启动参数摆出各种状态看界面。正式版里这段代码会被裁掉。
@@ -109,6 +110,7 @@ object Demo {
         when (i.getStringExtra("sheet")) {
             "phones" -> a.openOverlay(::phonesSheet)
             "export" -> a.openOverlay(::exportSheet)
+            "update" -> a.openOverlay(::updateSheet)
             "quick" -> {
                 a.showProjection()
                 a.openOverlay(::quickSheet)

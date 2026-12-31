@@ -40,6 +40,7 @@ object Prefs {
     val BAND = Pref("band", 0)                 // 0 = 5 GHz 1 = 2.4 GHz
     val SPEED = Pref("speed", 1)               // 取不到车速时用：0 慢 30 / 1 中 60 / 2 快 100
     val DEBUG = Pref("debug", 0)               // 调试模式：记录全部日志，可导出
+    val AUTO_UPDATE = Pref("auto_update", 1)   // 启动后定期在后台静默检查更新（只检查，不自动下载）
     val NIGHT = Pref("night", 0)               // 不是设置：上次车灯开没开。启动时先按它出界面，免得先白后黑
 
     /** 四档车速各自的提前距离（米）：40 以下、40–80、80–120、120 以上。 */

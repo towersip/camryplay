@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 只在车机自己的热点上收发：投屏的各条连接、手机端网页。 -->
+    <!-- 只在车机自己的热点上收发：投屏的各条连接、手机端网页；在线检查更新也会联网。 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 检查更新时优先挑选连着外网的网卡，不干扰 CarPlay 本地热点路由。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 系统安装器安装下载好的更新包。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 热点建在系统 Wi-Fi 的网卡旁边：系统 Wi-Fi 没开的时候要先把它打开。 -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -51,5 +55,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <!-- 在线升级只读文件提供者：仅暴露应用缓存里的已校验安装包给系统安装器。 -->
+        <provider
+            android:name="com.camry.play.update.UpdateApkProvider"
+            android:authorities="${applicationId}.update-apks"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

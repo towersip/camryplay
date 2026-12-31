@@ -85,11 +85,23 @@ android {
         // 最低版本就是车机的版本：只为这一台车机写。
         minSdk = 25
         targetSdk = 22
-        versionCode = 54
-        versionName = "0.2.16"
+        versionCode = 55
+        versionName = "0.2.17"
         ndk { abiFilters += "armeabi-v7a" }
         // 「调试」页列不列在左边：默认列，打包时加 -PdebugPage=false 就不列。发版的流程加了它。
         buildConfigField("boolean", "DEBUG_PAGE", (findProperty("debugPage") != "false").toString())
+        // 在线升级配置（参考 DiPlay）：默认绑定到自有仓库 GitHub Releases，也支持自建 DiPlay v1 服务，均可在应用内覆盖。
+        val updateApiBase = ((findProperty("updateApiBaseUrl") as String?)
+            ?: System.getenv("CAMRYPLAY_UPDATE_API_BASE_URL") ?: "").trim().trimEnd('/')
+        val updateAppId = ((findProperty("updateAppId") as String?) ?: "camryplay").trim()
+        val updateChannel = ((findProperty("updateChannel") as String?) ?: "stable").trim().lowercase()
+        val updateGithubRepo = ((findProperty("updateGithubRepo") as String?)
+            ?: System.getenv("CAMRYPLAY_UPDATE_GITHUB_REPO") ?: "towersip/camryplay").trim()
+        require(updateChannel in setOf("stable", "beta", "alpha")) { "updateChannel must be stable, beta or alpha" }
+        buildConfigField("String", "UPDATE_API_BASE_URL", "\"$updateApiBase\"")
+        buildConfigField("String", "UPDATE_APP_ID", "\"$updateAppId\"")
+        buildConfigField("String", "UPDATE_CHANNEL", "\"$updateChannel\"")
+        buildConfigField("String", "UPDATE_GITHUB_REPO", "\"$updateGithubRepo\"")
     }
     buildTypes {
         debug {
