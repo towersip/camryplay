@@ -186,6 +186,13 @@ class AirPlay(
         return true
     }
 
+    /** 通知手机在 CarPlay 画面打开指定界面（例如 "mobilephone:" 拨号页）。没在投屏返回 false。 */
+    fun requestUi(url: String? = null): Boolean {
+        val s = session ?: return false
+        s.command("requestUI", if (url.isNullOrEmpty()) null else mapOf("url" to url))
+        return true
+    }
+
     /** Siri 键按下（[down]）或松开。没在投屏返回 false。 */
     fun siri(down: Boolean): Boolean {
         val s = session ?: return false
@@ -706,7 +713,12 @@ class AirPlay(
          * 麦克风反过来用同样的格式发到手机给的端口。
          */
         private inner class AudioStream(val id: Int, val type: Int, val audioType: String, val conn: Long, val clock: Int, micPort: Int) {
-            val data = DatagramSocket()
+            val data = DatagramSocket().apply {
+                // 无线热点开启了 WMM QoS：通话和语音包标为 DSCP EF (0xB8) 进最高优先级 AC_VO 语音队列，避免被视频大包排队拖慢
+                if (audioType == "telephony" || audioType == "speechRecognition") {
+                    quiet { trafficClass = 0xB8 }
+                }
+            }
 
             /** 控制端口只是开着：手机往这里发的东西不用看，我们也不发。 */
             val control = DatagramSocket()

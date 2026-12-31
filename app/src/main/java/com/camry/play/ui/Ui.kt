@@ -42,7 +42,7 @@ fun box(color: Int, radius: Float = 0f, strokeW: Int = 0, stroke: Int = 0): Grad
     }
 
 /** 可按的底：圆角纯色（或描边），按下有水波。 */
-fun Context.pressable(color: Int, radius: Int = 10, strokeW: Int = 0, stroke: Int = 0): Drawable {
+fun Context.pressable(color: Int, radius: Int = 14, strokeW: Int = 0, stroke: Int = 0): Drawable {
     val r = dp(radius).toFloat()
     return RippleDrawable(ColorStateList.valueOf(Theme.c.press), box(color, r, dp(strokeW), stroke), box(Color.WHITE, r))
 }
@@ -82,6 +82,13 @@ fun Context.row(gap: Int = 0, gravity: Int = Gravity.CENTER_VERTICAL): LinearLay
 /** 竖排。 */
 fun Context.col(gap: Int = 0, gravity: Int = Gravity.NO_GRAVITY): LinearLayout = linear(LinearLayout.VERTICAL, gap, gravity)
 
+/** 给设置页容器套上通透圆角卡片底（不增加上下内边距，保持行高与滚动契约一致）。 */
+fun LinearLayout.cardSurface(): LinearLayout = apply {
+    val c = Theme.c
+    background = box(c.card, context.dp(22).toFloat(), maxOf(1, context.dp(1)), c.cardBd)
+    setPadding(context.dp(24), 0, context.dp(24), 0)
+}
+
 fun <T : View> LinearLayout.add(
     v: T, w: Int = WRAP, h: Int = WRAP, weight: Float = 0f, ml: Int = 0, mt: Int = 0, mr: Int = 0, mb: Int = 0, gravity: Int = -1,
 ): T {
@@ -113,14 +120,14 @@ fun LinearLayout.line() {
     addView(View(context).apply { setBackgroundColor(Theme.c.ln) }, LinearLayout.LayoutParams(MATCH, maxOf(1, context.dp(1))))
 }
 
-/** 按钮：可带图标，文字和样式可以随时换。 */
+/** 按钮：圆润胶囊风格，可带图标，文字和样式可以随时换。 */
 class Btn(ctx: Context) : LinearLayout(ctx) {
     private val icon = ImageView(ctx)
     private val text = ctx.label("", 22)
 
     init {
         gravity = Gravity.CENTER
-        addView(icon, LayoutParams(ctx.dp(24), ctx.dp(24)).apply { rightMargin = ctx.dp(10) })
+        addView(icon, LayoutParams(ctx.dp(22), ctx.dp(22)).apply { rightMargin = ctx.dp(10) })
         addView(text)
     }
 
@@ -134,18 +141,18 @@ class Btn(ctx: Context) : LinearLayout(ctx) {
             else -> c.tx
         }
         background = when (kind) {
-            PRI -> context.pressable(c.ac)
-            CTL2 -> context.pressable(c.ctl2)
-            DANGER -> context.pressable(Color.TRANSPARENT, 10, 2, c.bad)
-            DANGER_ON -> context.pressable(c.bad)
-            OFF -> box(c.ctl, context.dp(10).toFloat())
-            else -> context.pressable(c.ctl)
+            PRI -> context.pressable(c.ac, 16)
+            CTL2 -> context.pressable(c.ctl2, 16, 1, c.cardBd)
+            DANGER -> context.pressable(c.badBg, 16, 2, c.bad)
+            DANGER_ON -> context.pressable(c.bad, 16)
+            OFF -> box(c.ctl, context.dp(16).toFloat())
+            else -> context.pressable(c.card, 16, 1, c.cardBd)
         }
-        val pad = context.dp(if (kind == PRI) 32 else 24)
+        val pad = context.dp(if (kind == PRI) 28 else 22)
         setPadding(pad, 0, pad, 0)
         text.text = label
         text.setTextColor(fg)
-        text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (kind == PRI || kind == OFF) 24f else 22f)
+        text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (kind == PRI || kind == OFF) 22f else 20f)
         text.typeface = weight(if (kind == CTL || kind == CTL2) 500 else 600)
         icon.visibility = if (iconRes == 0) GONE else VISIBLE
         if (iconRes != 0) {
@@ -157,11 +164,11 @@ class Btn(ctx: Context) : LinearLayout(ctx) {
     }
 
     companion object {
-        const val CTL = 0        // 灰底，普通操作
-        const val CTL2 = 1       // 弹出面板上的灰底
-        const val PRI = 2        // 主操作
-        const val DANGER = 3     // 危险操作，红描边
-        const val DANGER_ON = 4  // 危险操作等待确认，红底
+        const val CTL = 0        // 通透卡片底，普通操作
+        const val CTL2 = 1       // 弹出面板上的灰蓝底
+        const val PRI = 2        // CarPlay 主蓝操作
+        const val DANGER = 3     // 危险操作，红描边 + 浅红底
+        const val DANGER_ON = 4  // 危险操作等待确认，实红底
         const val OFF = 5        // 不可用
     }
 }
@@ -172,7 +179,7 @@ fun Context.btn(label: String, icon: Int = 0, kind: Int = Btn.CTL, onClick: (() 
         if (onClick != null) setOnClickListener { onClick() }
     }
 
-/** 开关。 */
+/** 开关：采用 iOS CarPlay 经典苹果绿开启态。 */
 class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit) : View(ctx) {
     var on = on
         set(v) {
@@ -189,19 +196,19 @@ class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit)
         }
     }
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((80 * d).toInt(), (44 * d).toInt())
+    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((76 * d).toInt(), (42 * d).toInt())
 
     override fun onDraw(c: Canvas) {
         val h = height.toFloat()
-        paint.color = if (on) Theme.c.ac else Theme.c.off
+        paint.color = if (on) Theme.c.ok else Theme.c.off
         c.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2, h / 2, paint)
         paint.color = Color.WHITE
-        val r = 17 * d
-        c.drawCircle(if (on) width - 5 * d - r else 5 * d + r, h / 2, r, paint)
+        val r = 16.5f * d
+        c.drawCircle(if (on) width - 4.5f * d - r else 4.5f * d + r, h / 2, r, paint)
     }
 }
 
-/** 几选一。 */
+/** 几选一：圆润胶囊轨道 + CarPlay 亮蓝激活态。 */
 class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, private val onSel: (Int) -> Unit) : LinearLayout(ctx) {
     var sel = sel
         set(v) {
@@ -210,14 +217,17 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
         }
 
     init {
-        dividerDrawable = GradientDrawable().apply { setSize(ctx.dp(6), 0) }
+        val c = Theme.c
+        background = box(c.ctl, ctx.dp(14).toFloat())
+        setPadding(ctx.dp(4), ctx.dp(4), ctx.dp(4), ctx.dp(4))
+        dividerDrawable = GradientDrawable().apply { setSize(ctx.dp(4), 0) }
         showDividers = SHOW_DIVIDER_MIDDLE
         for (i in labels.indices) {
-            val t = ctx.label(labels[i], 22)
+            val t = ctx.label(labels[i], 20)
             t.gravity = Gravity.CENTER
             if (itemW == 0) {
-                t.minWidth = ctx.dp(104)
-                t.setPadding(ctx.dp(22), 0, ctx.dp(22), 0)
+                t.minWidth = ctx.dp(92)
+                t.setPadding(ctx.dp(18), 0, ctx.dp(18), 0)
             }
             t.setOnClickListener {
                 if (this.sel != i) {
@@ -225,7 +235,7 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
                     onSel(i)
                 }
             }
-            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(60)))
+            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(48)))
         }
         paint()
     }
@@ -235,9 +245,9 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
         for (i in 0 until childCount) {
             val t = getChildAt(i) as TextView
             val on = i == sel
-            t.background = context.pressable(if (on) c.sel else c.ctl)
-            t.setTextColor(if (on) c.selTx else c.tx)
-            t.typeface = weight(if (on) 600 else 400)
+            t.background = if (on) context.pressable(c.ac, 11) else context.pressable(Color.TRANSPARENT, 11)
+            t.setTextColor(if (on) c.acTx else c.tx)
+            t.typeface = weight(if (on) 600 else 500)
         }
     }
 }
@@ -249,20 +259,20 @@ class Stepper(
 ) : LinearLayout(ctx) {
     var value = value
         private set
-    private val text = ctx.label("", 28, weight = 600)
+    private val text = ctx.label("", 26, weight = 600)
 
     init {
         gravity = Gravity.CENTER_VERTICAL
-        addView(key(R.drawable.ic_minus, -step), LayoutParams(ctx.dp(64), ctx.dp(56)))
+        addView(key(R.drawable.ic_minus, -step), LayoutParams(ctx.dp(58), ctx.dp(50)))
         text.gravity = Gravity.CENTER
-        addView(text, LayoutParams(ctx.dp(152), WRAP))
-        addView(key(R.drawable.ic_plus, step), LayoutParams(ctx.dp(64), ctx.dp(56)))
+        addView(text, LayoutParams(ctx.dp(146), WRAP))
+        addView(key(R.drawable.ic_plus, step), LayoutParams(ctx.dp(58), ctx.dp(50)))
         show()
     }
 
     private fun key(icon: Int, by: Int): View = FrameLayout(context).apply {
-        background = context.pressable(Theme.c.ctl)
-        put(context.icon(icon), 26, 26, Gravity.CENTER)
+        background = context.pressable(Theme.c.ctl, 13)
+        put(context.icon(icon), 24, 24, Gravity.CENTER)
         setOnClickListener {
             val v = (value + by).coerceIn(min, max)
             if (v != value) {
@@ -276,7 +286,7 @@ class Stepper(
     private fun show() {
         val n = value.toString()
         val s = SpannableString("$n $unit")
-        s.setSpan(AbsoluteSizeSpan(20, true), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        s.setSpan(AbsoluteSizeSpan(19, true), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         s.setSpan(ForegroundColorSpan(Theme.c.mu), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         text.text = s
     }
@@ -284,8 +294,8 @@ class Stepper(
 
 /** 设置项左边的名字和说明：名字是短名词，说明是下面的灰色小字。 */
 fun Context.caption(title: String, sub: String): LinearLayout = col(2).apply {
-    add(label(title, 26, weight = 500))
-    add(label(sub, 20, Theme.c.mu))
+    add(label(title, 24, weight = 500))
+    add(label(sub, 18, Theme.c.mu))
 }
 
 /** 一行设置：左边名字和说明，右边控件。[first] 为假时上面带分隔线。右边是开关时点整行都能切换。 */
@@ -311,5 +321,5 @@ fun View.whileAttached(on: () -> Unit, off: () -> Unit) {
     })
 }
 
-/** 一页：内容，加上标题右边可选的一块。 */
-class Page(val content: View, val right: View? = null)
+/** 一页：内容，加上标题右边可选的一块，以及可选副标题。 */
+class Page(val content: View, val right: View? = null, val subtitle: String = "")

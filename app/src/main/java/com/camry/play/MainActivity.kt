@@ -3,6 +3,7 @@ package com.camry.play
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -12,12 +13,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.camry.play.ui.Btn
+import com.camry.play.ui.DockHeaderView
 import com.camry.play.ui.MATCH
 import com.camry.play.ui.Page
 import com.camry.play.ui.Projection
 import com.camry.play.ui.Theme
 import com.camry.play.ui.WRAP
 import com.camry.play.ui.add
+import com.camry.play.ui.basePage
 import com.camry.play.ui.box
 import com.camry.play.ui.btn
 import com.camry.play.ui.col
@@ -26,6 +29,7 @@ import com.camry.play.ui.connectPage
 import com.camry.play.ui.debugPage
 import com.camry.play.ui.displayPage
 import com.camry.play.ui.dp
+import com.camry.play.ui.gradientBox
 import com.camry.play.ui.icon
 import com.camry.play.ui.label
 import com.camry.play.ui.logPage
@@ -36,11 +40,10 @@ import com.camry.play.ui.put
 import com.camry.play.ui.quickSheet
 import com.camry.play.ui.row
 import com.camry.play.ui.space
-import com.camry.play.ui.basePage
 import com.camry.play.ui.weight
 
 /**
- * 唯一的 Activity。三层：应用界面（左侧列表 + 当前页）、投屏画面、盖在最上面的面板。
+ * 唯一的 Activity。三层：新版 CarPlay 风格应用界面（左侧胶囊 Dock + 右侧冰蓝/午夜渐变舞台）、投屏画面、盖在最上面的面板。
  * 换页、开关面板都只是换 View，不动投屏的 Surface。
  */
 class MainActivity : Activity() {
@@ -48,7 +51,9 @@ class MainActivity : Activity() {
     private var shell: View? = null
     private var content: FrameLayout? = null
     private var title: TextView? = null
+    private var subtitle: TextView? = null
     private var headRight: FrameLayout? = null
+    private var dockHeader: DockHeaderView? = null
     private var enter: Btn? = null
     private var status: TextView? = null
     private var statusDot: View? = null
@@ -223,45 +228,56 @@ class MainActivity : Activity() {
         return if (id != 0) resources.getDimensionPixelSize(id) else 0
     }
 
-    // ---------------------------------------------------------------- 应用界面
+    // ---------------------------------------------------------------- 新版 CarPlay 座舱界面
 
     private fun build() {
         val c = Theme.c
         window.setBackgroundDrawable(box(c.bg))
         shell?.let { root.removeView(it) }
 
+        // 左侧 CarPlay 极简 Dock（244dp 宽，既舒展留白又能完整显示手机名不截断）
         val side = col()
-        side.setPadding(dp(24), dp(26), dp(16), dp(28))
+        side.setBackgroundColor(c.rail)
+        side.setPadding(dp(14), dp(22), dp(14), dp(22))
+        dockHeader = side.add(DockHeaderView(this), MATCH, 44, mb = 14)
+
         for (i in PAGES.indices) {
-            val item = row(16)
-            item.setPadding(dp(16), 0, dp(16), 0)
-            item.add(icon(ICONS[i]), 28, 28)
-            item.add(label(PAGES[i], 24))
+            val item = row(14)
+            item.setPadding(dp(16), 0, dp(14), 0)
+            item.add(icon(ICONS[i]), 24, 24)
+            item.add(label(PAGES[i], 21))
             item.setOnClickListener { show(i) }
-            items[i] = side.add(item, MATCH, 60, mb = 2)
+            items[i] = side.add(item, MATCH, 50, mb = 4)
             // 打包时加 -PdebugPage=false 的安装包不列「调试」页
             if (i == DEBUG_PAGE && !BuildConfig.DEBUG_PAGE) item.visibility = View.GONE
         }
         side.space()
-        val st = row(10)
-        st.setPadding(dp(16), 0, dp(16), dp(14))
-        statusDot = st.add(View(this), 12, 12)
-        status = st.add(label("", 20, c.mu))
+        val st = row(8)
+        st.setPadding(dp(10), 0, dp(10), dp(12))
+        statusDot = st.add(View(this), 10, 10)
+        status = st.add(label("", 18, c.mu), 0, WRAP, 1f)
         side.add(st, MATCH, WRAP)
-        enter = side.add(btn("进入投屏", R.drawable.ic_cast, Btn.OFF) { showProjection() }, MATCH, 68)
+        enter = side.add(btn("进入投屏", R.drawable.ic_cast, Btn.OFF) { showProjection() }, MATCH, 60)
         enter!!.setPadding(0, 0, 0, 0)
 
+        val railDivider = View(this).apply { setBackgroundColor(c.railLn) }
+
+        // 右侧通透渐变主舞台（保持 26/28/80 顶部与底部尺寸契约，确保各种顶栏高度下滚动无截断）
         val main = col()
-        main.setPadding(dp(32), dp(26), dp(60), dp(28))
+        main.background = gradientBox(intArrayOf(c.bgTop, c.bgMid, c.bgEnd))
+        main.setPadding(dp(36), dp(26), dp(42), dp(28))
         val head = row(gravity = Gravity.TOP)
-        title = head.add(label("", 42, weight = 500), 0, WRAP, 1f)
-        headRight = head.add(FrameLayout(this))
+        val titleCol = col(4)
+        title = titleCol.add(label("", 36, c.tx, weight = 600))
+        subtitle = titleCol.add(label("", 17, c.mu, weight = 500))
+        head.add(titleCol, 0, WRAP, 1f)
+        headRight = head.add(FrameLayout(this), mt = 4)
         main.add(head, MATCH, 80)
         content = main.add(FrameLayout(this), MATCH, 0, 1f)
 
         val s = row(gravity = Gravity.FILL_VERTICAL)
-        s.setBackgroundColor(c.bg)
-        s.add(side, 276, MATCH)
+        s.add(side, 244, MATCH)
+        s.add(railDivider, 1, MATCH)
         s.add(main, 0, MATCH, 1f)
         s.visibility = if (projection.active) View.GONE else View.VISIBLE
         shell = s
@@ -270,18 +286,18 @@ class MainActivity : Activity() {
         show(page)
     }
 
-    /** 切到第 [i] 页：连接、常用、显示、导航、媒体、基础、调试、日志。 */
+    /** 切到第 [i] 页：连接（首页）、常用、显示、导航、媒体、基础、调试、日志。 */
     fun show(i: Int) {
         val c = Theme.c
         page = i
         for (k in items.indices) {
             val item = items[k] ?: continue
             val on = k == i
-            item.background = if (on) box(c.ctl, dp(10).toFloat()) else pressable(0)
-            (item.getChildAt(0) as android.widget.ImageView).setColorFilter(if (on) c.tx else c.mu)
+            item.background = if (on) box(c.ac, dp(16).toFloat()) else pressable(Color.TRANSPARENT, 16)
+            (item.getChildAt(0) as android.widget.ImageView).setColorFilter(if (on) c.acTx else c.mu)
             val t = item.getChildAt(1) as TextView
-            t.setTextColor(if (on) c.tx else c.mu)
-            t.typeface = weight(if (on) 600 else 400)
+            t.setTextColor(if (on) c.acTx else c.mu)
+            t.typeface = weight(if (on) 600 else 500)
         }
         val p: Page = when (i) {
             0 -> connectPage(this)
@@ -293,7 +309,9 @@ class MainActivity : Activity() {
             6 -> debugPage(this)
             else -> logPage(this)
         }
-        title!!.text = PAGES[i]
+        title!!.text = if (i == 0) "CarPlay" else PAGES[i]
+        subtitle!!.text = p.subtitle.ifEmpty { SUBTITLES[i] }
+        subtitle!!.visibility = if (subtitle!!.text.isEmpty()) View.GONE else View.VISIBLE
         headRight!!.removeAllViews()
         if (p.right != null) headRight!!.addView(p.right)
         content!!.removeAllViews()
@@ -314,17 +332,28 @@ class MainActivity : Activity() {
         enter?.set("进入投屏", R.drawable.ic_cast, if (on) Btn.PRI else Btn.OFF)
         enter?.setPadding(0, 0, 0, 0)
         status?.text = when (Session.state) {
-            Session.CONNECTED -> Session.phone      // 这一栏窄，只放得下手机名；有线还是无线，连接页上写着
+            Session.CONNECTED -> Session.phone      // 这一栏窄，只放得下手机名；有线还是无线，首页横幅上写着
             Session.CONNECTING -> "连接中"
             else -> "未连接"
         }
-        statusDot?.background = box(if (on) c.ok else if (Session.state == Session.CONNECTING) c.ac else c.off, dp(6).toFloat())
+        statusDot?.background = box(if (on) c.ok else if (Session.state == Session.CONNECTING) c.ac else c.off, dp(5).toFloat())
+        dockHeader?.refresh()
+        if (page == 0) {
+            subtitle?.text = homeSubtitle()
+        }
         // 断开了就离开投屏画面，回到应用。
         if (!on && projection.active) hideProjection()
         // 刚连上、界面就在前面：进投屏。平时是第一帧画出来时切的（Cast.onShow），但画面比解码器先到的话
         // 那边当成「界面在后台」不切，上电时 10 次里有 3 次停在连接页（2026-12-28 台架）
         if (on && !wasOn && Video.front && !projection.active) showProjection()
         wasOn = on
+    }
+
+    private fun homeSubtitle(): String = when (Session.state) {
+        Session.CONNECTED -> "连接成功 · 享受智能驾驶体验"
+        Session.CONNECTING -> "正在建立 CarPlay 连接"
+        Session.FAILED -> "连接遇到问题 · 请查看下方提示"
+        else -> "等待 iPhone 接入 · 支持有线与无线"
     }
 
     private var wasOn = false
@@ -358,21 +387,31 @@ class MainActivity : Activity() {
         overlayMaker = null
     }
 
-    /** 居中的弹出面板，周围压暗。 */
+    /** 居中的弹出面板，周围压暗，24dp 通透圆角描边。 */
     fun modal(width: Int, body: LinearLayout): View {
         val c = Theme.c
         val f = FrameLayout(this)
         f.setBackgroundColor(c.scrim)
         f.isClickable = true
-        body.background = box(c.pop, dp(14).toFloat())
-        body.setPadding(dp(36), dp(36), dp(36), dp(36))
+        body.background = box(c.pop, dp(24).toFloat(), maxOf(1, dp(1)), c.cardBd)
+        body.setPadding(dp(34), dp(30), dp(34), dp(30))
         body.isClickable = true
         f.put(body, width, WRAP, Gravity.CENTER)
         return f
     }
 
     companion object {
-        val PAGES = arrayOf("连接", "常用", "显示", "导航", "媒体", "基础", "调试", "日志")
+        val PAGES = arrayOf("首页", "常用", "显示", "导航", "媒体", "设置", "调试", "日志")
+        val SUBTITLES = arrayOf(
+            "等待 iPhone 接入 · 支持有线与无线",
+            "高频开关与一键外观调节",
+            "1280×720 硬件直出 · 昼夜外观与布局",
+            "原车仪表盘与风挡 HUD 实时转向同步",
+            "仪表曲目、车载歌词与方向盘快捷按键",
+            "开机自启、通道策略、原厂应用与在线更新",
+            "车机硬件通道自检、HUD 与仪表联调",
+            "核心与完整运行日志流，支持手机扫码导出",
+        )
         val ICONS = intArrayOf(
             R.drawable.ic_link, R.drawable.ic_star, R.drawable.ic_screen, R.drawable.ic_nav, R.drawable.ic_music,
             R.drawable.ic_sliders, R.drawable.ic_pulse, R.drawable.ic_log,

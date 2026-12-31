@@ -283,8 +283,8 @@ fun quickSheet(a: MainActivity): View {
     f.put(back)
 
     val sheet = a.col()
-    sheet.setBackgroundColor(c.bg)
-    sheet.setPadding(a.dp(48), a.dp(20), a.dp(48), a.dp(24))
+    sheet.background = box(c.pop, a.dp(24).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
+    sheet.setPadding(a.dp(40), a.dp(20), a.dp(40), a.dp(24))
     sheet.isClickable = true
     val cols = a.row(72, Gravity.TOP)
     val l = a.col()
@@ -337,6 +337,6 @@ fun quickSheet(a: MainActivity): View {
     }
     foot.add(off, WRAP, 64)
     sheet.add(foot, MATCH, WRAP, mt = 18)
-    f.put(sheet, MATCH, WRAP, Gravity.TOP)
+    f.put(sheet, MATCH, WRAP, Gravity.TOP, ml = 28, mt = 14, mr = 28)
     return f
 }

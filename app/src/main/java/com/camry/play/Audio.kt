@@ -38,6 +38,11 @@ object Audio {
     private var manager: AudioManager? = null
     private var played = false          // 这次会话放过音乐：暂停时也留着音乐的焦点，放掉的话车机会关掉这个音源
 
+    /** 当前是否有通话音频流活跃（iAP2 漏报第三方语音通话时供方向盘电话键兜底）。 */
+    @Volatile
+    var inCall = false
+        private set
+
     fun init(context: Context) {
         manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         Route.init(context)
@@ -109,6 +114,7 @@ object Audio {
             if (o.call) call = true
             if (o.mic != null) mic = true
         }
+        inCall = call
         Route.update(played, guide, call, mic, pick)
     }
 
@@ -199,13 +205,19 @@ object Audio {
             val mask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
             if (min <= 0) throw IllegalStateException("系统不支持 $rate Hz")
-            // 垫底：音乐 300 毫秒，提示音和导航播报 150 毫秒，通话和语音 60 毫秒（要跟手，垫少一点）
-            val cushion = rate * (if (talk) 60 else if (music) 300 else 150) / 1000
+            // 垫底：音乐 300ms，提示音/导航播报 150ms，通话 30ms、Siri 40ms（无线通话严控缓冲，避免抖动后延迟堆积）
+            val cushionMs = when {
+                call -> 30
+                talk -> 40
+                music -> 300
+                else -> 150
+            }
+            val cushion = rate * cushionMs / 1000
             // 音乐攒够 500 毫秒才出声：手机开始发音乐半秒左右会自己停一下（多数约 0.35 秒），之后也不补，
             // 只垫 300 毫秒就会放完、断一下。也记到过 0.6 秒多的，那种可能还会断：再多攒，延迟就太大了。多攒的那截没用掉的话，靠微调速率慢慢退回垫底
             val start = if (music) rate * 500 / 1000 else cushion
             frameBytes = channels * 2
-            // 缓冲的容量：出声时攒的那么多，上面再留垫底的两倍给一下子涌过来的包
+            // 缓冲的容量：通话收紧上限（最多 3 倍垫底 ≈ 90ms），其余保留充足余量
             track = AudioTrack(
                 AudioAttributes.Builder().setLegacyStreamType(if (music) Route.MEDIA else Route.GUIDE).build(),
                 AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build(),
@@ -217,7 +229,7 @@ object Audio {
             }
             // 系统要等缓冲填满才开始出声：先把「满」定在 start 那么多，出声以后再放开到整个容量
             track.setBufferSizeInFrames(start)
-            playout = Playout(rate, cushion)
+            playout = Playout(rate, cushion, realtime = talk)
             silence = ByteArray(minOf(cushion, rate / 50) * frameBytes)
             speed = rate
             try {
@@ -239,15 +251,25 @@ object Audio {
             track.play()
         }
 
-        /** 写一包之前：该补静音就补，该微调速率就调。 */
-        private fun pace(now: Long) {
+        private var prioSet = false
+
+        /** 写一包之前：该补静音就补，该微调速率就调。返回 true 表示实时语音积压过深、当前包应跳过输出以追回低延迟。 */
+        private fun pace(now: Long): Boolean {
+            if (!prioSet) {
+                prioSet = true
+                Process.setThreadPriority(if (talk) Process.THREAD_PRIORITY_URGENT_AUDIO else Process.THREAD_PRIORITY_AUDIO)
+            }
             if (gapAt != 0L && now - gapAt >= 1000) caughtUp(now)
             val head = track.playbackHeadPosition.toLong() and 0xffffffffL
             if (!wide && head > 0) {
                 wide = true
-                // 这一路的包都在自己的线程上来：别让它给界面和日志让路
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 track.setBufferSizeInFrames(track.bufferCapacityInFrames)
+            }
+            if (talk && playout.shouldDrop(head)) {
+                if (playout.trimmed <= 5 || playout.trimmed % 50 == 0) {
+                    Logs.v { "无线语音缓冲积压，丢弃过期帧保持低延迟（累计 ${playout.trimmed} 次）" }
+                }
+                return true
             }
             val left = playout.written - head
             var pad = playout.before(head, track.underrunCount)
@@ -275,6 +297,7 @@ object Audio {
                 track.playbackRate = speed
                 Logs.v { "手机和车机的时钟有偏差，播放速率调到 $speed Hz" }
             }
+            return false
         }
 
         /** 断声过了一秒：比这段时间多到的，就是晚到后一下子补来的。 */
@@ -289,24 +312,27 @@ object Audio {
             val now = SystemClock.uptimeMillis()
             arrivals.packet(buf, off - 12, now)
             mic?.heard()
-            pace(now)
+            val drop = pace(now)
             when (codec) {
                 Info.PCM -> {
-                    // 手机发的是高位在前，系统要低位在前：原地对调
-                    var i = off
-                    val end = off + (len and 1.inv())
-                    while (i < end) {
-                        val t = buf[i]
-                        buf[i] = buf[i + 1]
-                        buf[i + 1] = t
-                        i += 2
+                    if (!drop) {
+                        // 手机发的是高位在前，系统要低位在前：原地对调
+                        var i = off
+                        val end = off + (len and 1.inv())
+                        while (i < end) {
+                            val t = buf[i]
+                            buf[i] = buf[i + 1]
+                            buf[i + 1] = t
+                            i += 2
+                        }
+                        feed.push(end - off, frameBytes) { track.write(buf, off + it, end - off - it, AudioTrack.WRITE_NON_BLOCKING) }
                     }
-                    feed.push(end - off, frameBytes) { track.write(buf, off + it, end - off - it, AudioTrack.WRITE_NON_BLOCKING) }
                 }
                 Info.OPUS -> {
+                    // 即使跳过写入也要先喂给解码器，保持 Opus 内部预测状态连续
                     val p = pcm!!
                     val n = Opus.decode(opus, buf, off, len, p)
-                    if (n > 0) feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
+                    if (!drop && n > 0) feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
                 }
                 else -> decodeAac(buf, off, len)
             }
@@ -431,8 +457,9 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
     }
 
     override fun run() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         synchronized(this) {
-            val end = SystemClock.uptimeMillis() + 500
+            val end = SystemClock.uptimeMillis() + 250
             while (!(heard && granted) && !quit) {
                 val left = end - SystemClock.uptimeMillis()
                 if (left <= 0) break
@@ -449,7 +476,7 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
         val step = if (opus) clock / 50 else samples
         val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, samples * 8))
+            AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, samples * 4))
         } catch (e: RuntimeException) {
             null
         }

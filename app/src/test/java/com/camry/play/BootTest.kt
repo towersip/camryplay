@@ -165,13 +165,16 @@ class BootTest {
         after(70_000)
         opened(Boot.RESUME)
         assertTrue("下次上电重新算", returns("MM_07_02_01"))
+        after(70_000)
+        opened(Boot.RESUME)
+        assertTrue("混动 813B 桌面启动时也能拉回前台", returns("MM_07_02_01_813"))
     }
 
     /** 过了上电那一阵再被盖住：是用户按的，连看都不看。 */
     @Test
     fun looksOnlyRightAfterPowerOn() {
         val looked = java.util.concurrent.Semaphore(0)
-        Boot.showing = { if (it.endsWith("MM_07_02_01 ")) looked.release(); false }   // 别的测试留下的 flow 线程也会来看，不数它
+        Boot.showing = { if (Thread.currentThread().name == "boot" && it.endsWith("MM_07_02_01")) looked.release(); false }   // 别的测试留下的 flow 线程也会来看，不数它
         opened(Intent.ACTION_BOOT_COMPLETED)
         Boot.left(app)
         assertTrue(looked.tryAcquire(5, TimeUnit.SECONDS))

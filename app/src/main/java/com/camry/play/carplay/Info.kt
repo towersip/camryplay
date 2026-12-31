@@ -80,8 +80,10 @@ object Info {
     private fun latency(type: Int, audioType: String?): Map<String, Any?> {
         val m = linkedMapOf<String, Any?>("type" to type)
         if (audioType != null) m["audioType"] = audioType
-        m["inputLatencyMicros"] = 0
-        m["outputLatencyMicros"] = 0
+        // 通话汇报接近真实值的低延迟估算，辅助 iPhone 端回声消除（AEC）窗口对齐
+        val isCall = audioType == "telephony"
+        m["inputLatencyMicros"] = if (isCall) 40_000 else 0
+        m["outputLatencyMicros"] = if (isCall) 45_000 else 0
         return m
     }
 

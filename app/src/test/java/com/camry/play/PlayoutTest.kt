@@ -128,4 +128,20 @@ class PlayoutTest {
         assertEquals(0, e.underruns)
         assertTrue(low < rate && low >= rate - rate * 3 / 1000)
     }
+
+    @Test
+    fun realtimeCallCapsLatencyAndCatchesUpQuickly() {
+        val callTarget = rate * 30 / 1000          // 30 ms
+        val p = Playout(rate, callTarget, realtime = true)
+        p.before(0, 0)
+        // 模拟无线突发涌入 120ms 语音数据：超出 90ms 上限后主动丢旧帧控延迟
+        p.wrote(rate * 120 / 1000)
+        assertTrue("积压 120ms 应触发控延迟丢帧", p.shouldDrop(0))
+        assertEquals(1, p.trimmed)
+        // 消耗回 40ms 后不再丢帧，并快速提速追回 30ms 垫底（明显高于音乐 0.3% 上限）
+        val head = (rate * 80 / 1000).toLong()
+        assertTrue(!p.shouldDrop(head))
+        repeat(16) { p.before(head, 0) }
+        assertTrue("实时通话应提速收敛，当前 ${p.speed}", p.speed > rate + rate * 3 / 1000)
+    }
 }

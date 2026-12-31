@@ -67,6 +67,9 @@ try {
     if (-not $SkipTests) {
         $argsList += @(
             ":app:testDebugUnitTest", "-x", "hostJni", "-x", "dhcpTest",
+            "--tests", "com.camry.play.CallKeyTest",
+            "--tests", "com.camry.play.PlayoutTest",
+            "--tests", "com.camry.play.BootTest",
             "--tests", "com.camry.play.UpdateTest",
             "--tests", "com.camry.play.Api25Test",
             "--tests", "com.camry.play.ShareTest"

@@ -1,5 +1,7 @@
 package com.camry.play.ui
 
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
@@ -7,6 +9,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.camry.play.BuildConfig
 import com.camry.play.Car
+import com.camry.play.Cast
 import com.camry.play.FlowPage
 import com.camry.play.Link
 import com.camry.play.MainActivity
@@ -18,30 +21,50 @@ import com.camry.play.WifiMode
 import com.camry.play.update.UpdateStage
 import com.camry.play.update.Updater
 
-// ---------------------------------------------------------------- 连接
+// ---------------------------------------------------------------- 首页（CarPlay 通透座舱风）
 
 fun connectPage(a: MainActivity): Page {
     val c = Theme.c
-    val body = a.col()
-    val sub = body.add(a.label("", 22, c.mu))
-    val hero = a.row(gravity = Gravity.BOTTOM)
-    val title = hero.add(a.label("", 104, weight = 500), 0, WRAP, 1f)
-    title.letterSpacing = -0.02f
-    val right = a.col(6, Gravity.END)
-    val rLabel = right.add(a.label("", 20, c.mu))
-    val rv = a.row(8, Gravity.BOTTOM)
-    val rValue = rv.add(a.label("", 64, weight = 500))
-    rv.add(a.label("秒", 26, c.mu), mb = 6)
-    right.add(rv)
-    val rNote = right.add(a.label("", 20, c.ok))
-    hero.add(right, mb = 8)
-    body.add(hero, MATCH, WRAP, mt = 10)
-    body.add(Timeline(a), MATCH, WRAP, mt = 44)
-    val extra = body.add(FrameLayout(a), MATCH, WRAP)
-    body.space()
-    // 底部这一排按钮只用右端：屏幕底部中间是车机底栏的拉手，下面不放按钮。左端是版本号。
-    // 不能设成靠右对齐：中间有撑开的空白时，Android 7 会少算间隔，整排往右偏，按钮被切掉一截。
-    val bottom = body.add(a.row(12), MATCH, 68)
+    val body = a.col(14)
+
+    // 1) 全宽 CarPlay Hero 横幅（纯 Canvas 凯美瑞车头 + 发光 LED 大灯）
+    val heroWrap = FrameLayout(a)
+    heroWrap.background = gradientBox(
+        intArrayOf(c.heroStart, c.heroMid, c.heroEnd),
+        a.dp(24).toFloat(),
+        maxOf(1, a.dp(1)),
+        c.heroBd,
+        GradientDrawable.Orientation.LEFT_RIGHT,
+    )
+    val heroCar = HeroCarView(a)
+    heroWrap.put(heroCar, MATCH, MATCH)
+
+    val heroRow = a.row(22)
+    heroRow.setPadding(a.dp(28), 0, a.dp(28), 0)
+    val heroBadge = SquircleBadge(a, SquircleBadge.CARPLAY_IDLE)
+    heroRow.add(heroBadge, 80, 80)
+
+    val heroInfo = a.col(6)
+    val titleRow = a.row(12)
+    val heroTitle = titleRow.add(a.label("", 36, c.tx, 600))
+    val heroCta = titleRow.add(a.label("", 16, c.selTx, 600).apply {
+        background = box(c.card, a.dp(14).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
+        setPadding(a.dp(14), a.dp(5), a.dp(14), a.dp(5))
+    })
+    heroInfo.add(titleRow)
+    val heroSub = heroInfo.add(a.label("", 18, c.mu, 500))
+    heroRow.add(heroInfo, 0, WRAP, 1f)
+    heroWrap.put(heroRow, MATCH, MATCH)
+    body.add(heroWrap, MATCH, 140)
+
+    // 2) 3×2 舒展功能磁贴网格
+    val gridWrap = a.col(12)
+    body.add(gridWrap, MATCH, WRAP)
+
+    // 3) 底部全宽胶囊卡片（已连接：CarPlay 音乐控制 + 断开连接；未连接/连接中/失败：四段连接进度 + 主操作）
+    val bottomCard = FrameLayout(a)
+    bottomCard.background = box(c.card, a.dp(22).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
+    body.add(bottomCard, MATCH, 96)
 
     var armed = false
     val disarm = Runnable {
@@ -51,103 +74,248 @@ fun connectPage(a: MainActivity): Page {
     val tick = object : Runnable {
         override fun run() {
             if (Session.state != Session.CONNECTING) return
-            rValue.text = seconds((SystemClock.uptimeMillis() - Session.startedAt).toInt())
-            body.postDelayed(this, 100)
+            val sec = seconds((SystemClock.uptimeMillis() - Session.startedAt).toInt())
+            heroCta.text = "已用时 ${sec}s · 取消"
+            body.postDelayed(this, 150)
         }
+    }
+
+    fun makeTile(badgeKind: Int, title: String, sub: String, highlight: Boolean = false, onClick: () -> Unit): View {
+        val tile = a.row(14)
+        tile.background = a.pressable(c.card, 22, 1, if (highlight) c.ok else c.cardBd)
+        tile.setPadding(a.dp(18), 0, a.dp(16), 0)
+        tile.add(SquircleBadge(a, badgeKind), 54, 54)
+        val txt = a.col(3)
+        txt.add(a.label(title, 21, c.tx, 600))
+        txt.add(a.label(sub, 15, if (highlight) c.okTx else c.mu, if (highlight) 600 else 400))
+        tile.add(txt, 0, WRAP, 1f)
+        tile.add(a.icon(R.drawable.ic_cr, c.chev), 20, 20)
+        tile.setOnClickListener { onClick() }
+        return tile
+    }
+
+    fun buildTiles() {
+        gridWrap.removeAllViews()
+        val avail = Updater.available
+        val updateReady = Updater.stage == UpdateStage.READY
+        val updateSub = when {
+            updateReady -> "安装包已就绪，点此安装"
+            avail != null -> "发现新版 ${avail.version}"
+            else -> "当前 v${BuildConfig.VERSION_NAME}"
+        }
+        val naviSub = if (Prefs.on(Prefs.HUD)) {
+            if (Prefs.on(Prefs.HUD_ALWAYS)) "HUD 常驻 · 指南针" else "动态提前 · 指南针"
+        } else "转向提示已关"
+        val mediaSub = if (Prefs.on(Prefs.METER_NAME)) "仪表 CarPlay · 方控" else "仪表曲目 · 方控"
+        val dispSub = "${arrayOf("小", "中", "大")[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)]}尺寸 · ${if (Prefs.on(Prefs.FPS)) "60" else "30"} fps"
+        val sysSub = "${if (Prefs.on(Prefs.AUTO_START)) "开机自启" else "手动打开"} · ${if (Prefs.on(Prefs.WIRED)) "有线开" else "仅无线"}"
+        val diagSub = if (Session.state == Session.CONNECTED) "本次 ${seconds(Session.total(Session.ms))}s · 正常"
+        else if (Session.state == Session.FAILED) "查看失败日志"
+        else "运行日志 · 扫码导出"
+
+        val cells = listOf(
+            makeTile(SquircleBadge.NAVI, "导航 HUD", naviSub) { a.show(3) },
+            makeTile(SquircleBadge.MEDIA, "媒体与方控", mediaSub) { a.show(4) },
+            makeTile(SquircleBadge.DISPLAY, "显示画面", dispSub) { a.show(2) },
+            makeTile(SquircleBadge.SYSTEM, "系统设置", sysSub) { a.show(5) },
+            makeTile(SquircleBadge.UPDATE, "软件更新", updateSub, avail != null || updateReady) { a.openOverlay(::updateSheet) },
+            makeTile(SquircleBadge.DIAG, if (BuildConfig.DEBUG_PAGE) "诊断与日志" else "运行日志", diagSub) {
+                a.show(if (BuildConfig.DEBUG_PAGE) MainActivity.DEBUG_PAGE else MainActivity.LOG_PAGE)
+            },
+        )
+        gridWrap.add(a.grid(3, 12, 94, cells), MATCH, WRAP)
     }
 
     fun refresh() {
         val s = Session
-        val known = Session.total(s.prev) > 0
-        // 手机名放后面：连接中途才知道真名，放前面换名字时整行会跳
-        sub.text = if (s.state == Session.IDLE) "CarPlay" else (if (s.wired) "有线 CarPlay · " else "无线 CarPlay · ") + s.phone
-        title.text = TITLES[s.state]
-        extra.removeAllViews()
-        bottom.removeAllViews()
-        val avail = Updater.available
-        val verText = when {
-            Updater.stage == UpdateStage.READY -> "CamryPlay ${BuildConfig.VERSION_NAME} · 更新已就绪"
-            avail != null -> "CamryPlay ${BuildConfig.VERSION_NAME} · 有新版 ${avail.version}"
-            else -> "CamryPlay ${BuildConfig.VERSION_NAME}"
-        }
-        val verColor = if (avail != null || Updater.stage == UpdateStage.READY) c.ok else c.mu
-        val verLabel = a.label(verText, 20, verColor, if (avail != null || Updater.stage == UpdateStage.READY) 600 else 400)
-        verLabel.setOnClickListener { a.openOverlay(::updateSheet) }
-        bottom.add(verLabel)
-        bottom.space()
-        rNote.visibility = View.GONE
-        right.visibility = View.VISIBLE
-        body.removeCallbacks(tick)
-        // 车机记着的联网方式不对（见 WifiMode）：没连上的时候给一个改的按钮
         val mode = WifiMode.wrong
-        fun fix() {
-            if (mode.isNotEmpty()) bottom.add(a.btn("改成 Wi-Fi") { WifiMode.fix() }, WRAP, 64)
+        body.removeCallbacks(tick)
+        heroCar.connState = s.state
+        heroBadge.kind = when (s.state) {
+            Session.CONNECTED -> SquircleBadge.CARPLAY_OK
+            Session.CONNECTING -> SquircleBadge.CARPLAY_RUN
+            Session.FAILED -> SquircleBadge.CARPLAY_FAIL
+            else -> SquircleBadge.CARPLAY_IDLE
         }
+        heroBadge.invalidate()
+
+        val linkKind = if (s.wired) "有线 USB" else if (Prefs[Prefs.BAND] == 0) "无线 5 GHz" else "无线 2.4 GHz"
         when (s.state) {
-            Session.IDLE -> {
-                rLabel.text = if (s.wired) "上次有线用时" else "上次无线用时"
-                rValue.text = seconds(Session.total(s.prev))
-                if (!known) right.visibility = View.GONE
-                extra.put(a.label(if (mode.isEmpty()) "插上 iPhone 或打开手机蓝牙靠近车机，会自动连接" else "车机的 Wi-Fi 设成了「$mode」，上电后热点会被关掉", 22, c.mu), WRAP, WRAP, mt = 28)
-                fix()
-                bottom.add(a.btn("连接", 0, Btn.PRI) { Link.retry(a) }, WRAP, 64).setPadding(a.dp(44), 0, a.dp(44), 0)
+            Session.CONNECTED -> {
+                heroTitle.text = "已连接"
+                heroCta.text = "进入投屏 ›"
+                heroCta.setTextColor(c.okTx)
+                heroSub.text = "Apple CarPlay · ${s.phone} · $linkKind · ${seconds(Session.total(s.ms))} 秒"
+                heroSub.setTextColor(c.mu)
+                heroWrap.setOnClickListener { a.showProjection() }
             }
             Session.CONNECTING -> {
-                rLabel.text = "已用时"
+                heroTitle.text = "连接中"
+                heroCta.setTextColor(c.selTx)
+                heroSub.text = if (s.hint.isNotEmpty()) s.hint else "正在通过 $linkKind 连接 ${s.phone}..."
+                heroSub.setTextColor(c.mu)
+                heroWrap.setOnClickListener { Link.cancel() }
                 tick.run()
-                if (s.hint.isNotEmpty()) extra.put(a.label(s.hint, 24, c.tx, 500), WRAP, WRAP, mt = 28)
-                bottom.add(a.btn("取消") { Link.cancel() }, WRAP, 64).setPadding(a.dp(36), 0, a.dp(36), 0)
             }
             Session.FAILED -> {
-                right.visibility = View.GONE
-                val e = a.col(4)
-                val r = a.row(10)
-                r.add(a.icon(R.drawable.ic_warn, c.bad), 24, 24)
-                r.add(a.label(s.error, 24, c.bad, 500))
-                e.add(r)
-                e.add(a.label(s.hint, 20, c.mu), ml = 34)
-                extra.put(e, WRAP, WRAP, mt = 24)
-                bottom.add(a.btn("查看日志", R.drawable.ic_log) { a.show(MainActivity.LOG_PAGE) }, WRAP, 64)
-                fix()
-                bottom.add(a.btn("重试", 0, Btn.PRI) { Link.retry(a) }, WRAP, 64).setPadding(a.dp(44), 0, a.dp(44), 0)
+                heroTitle.text = "连接失败"
+                heroCta.text = "重新连接 ›"
+                heroCta.setTextColor(c.bad)
+                heroSub.text = if (s.hint.isNotEmpty()) "${s.error} · ${s.hint}" else s.error
+                heroSub.setTextColor(c.bad)
+                heroWrap.setOnClickListener { Link.retry(a) }
             }
             else -> {
-                rLabel.text = "连接用时"
-                rValue.text = seconds(Session.total(s.ms))
-                val by = Session.total(s.ms) - Session.total(s.prev)
-                if (known && (by >= 5 || by <= -5)) {
-                    rNote.visibility = View.VISIBLE
-                    rNote.text = (if (by < 0) "比上次快 " else "比上次慢 ") + seconds(if (by < 0) -by else by) + " 秒"
-                    rNote.setTextColor(if (by < 0) c.ok else c.warn)
-                }
-                // 断开是唯一的危险操作：点第一次变成确认，3 秒不点复原。
-                if (armed) bottom.add(a.label("3 秒后自动取消", 20, c.mu), mr = 4)
-                bottom.add(a.btn(if (armed) "确认断开" else "断开连接", R.drawable.ic_power, if (armed) Btn.DANGER_ON else Btn.DANGER) {
-                    body.removeCallbacks(disarm)
-                    if (armed) {
-                        armed = false
-                        Link.disconnect()
-                    } else {
-                        armed = true
-                        refresh()
-                        body.postDelayed(disarm, 3000)
-                    }
-                }, WRAP, 64)
+                heroTitle.text = "未连接"
+                heroCta.text = "立即连接 ›"
+                heroCta.setTextColor(c.selTx)
+                heroSub.text = if (mode.isEmpty()) "插上 iPhone 或打开手机蓝牙靠近车机，会自动连接"
+                else "车机的 Wi-Fi 设成了「$mode」，上电后热点会被关掉"
+                heroSub.setTextColor(if (mode.isEmpty()) c.mu else c.warnTx)
+                heroWrap.setOnClickListener { Link.retry(a) }
             }
+        }
+
+        buildTiles()
+        bottomCard.removeAllViews()
+
+        if (s.state == Session.CONNECTED) {
+            val bar = a.row(14)
+            bar.setPadding(a.dp(20), 0, a.dp(20), 0)
+            bar.add(SquircleBadge(a, SquircleBadge.ALBUM), 58, 58)
+
+            val trackBox = a.col(3)
+            val song = Car.title.ifEmpty { "CarPlay 音频已就绪" }
+            val subSong = if (Car.title.isNotEmpty()) {
+                listOf(Car.artist, Car.album).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { "Apple CarPlay 音频" }
+            } else {
+                "${s.phone} · $linkKind · ${seconds(Session.total(s.ms))} 秒"
+            }
+            trackBox.add(a.label(song, 20, c.tx, 600))
+            trackBox.add(a.label(subSong, 15, c.mu))
+            bar.add(trackBox, 0, WRAP, 1f)
+
+            fun mediaBtn(iconRes: Int, bgColor: Int, keyCode: Int): View = FrameLayout(a).apply {
+                background = a.pressable(bgColor, 26)
+                put(a.icon(iconRes, c.tx), 24, 24, Gravity.CENTER)
+                setOnClickListener { Cast.mediaKey(keyCode) }
+            }
+            bar.add(mediaBtn(R.drawable.ic_prev, Color.TRANSPARENT, 0), 48, 48)
+            bar.add(mediaBtn(R.drawable.ic_play, c.ctl, 2), 52, 52)
+            bar.add(mediaBtn(R.drawable.ic_next, Color.TRANSPARENT, 1), 48, 48)
+
+            bar.add(View(a).apply { setBackgroundColor(c.cardBd) }, 1, 40, ml = 6, mr = 6)
+
+            if (armed) bar.add(a.label("3 秒后取消", 16, c.mu))
+            val offBtn = a.btn(if (armed) "确认断开" else "断开连接", R.drawable.ic_power, if (armed) Btn.DANGER_ON else Btn.DANGER) {
+                body.removeCallbacks(disarm)
+                if (armed) {
+                    armed = false
+                    Link.disconnect()
+                } else {
+                    armed = true
+                    refresh()
+                    body.postDelayed(disarm, 3000)
+                }
+            }
+            bar.add(offBtn, WRAP, 54)
+            bottomCard.put(bar, MATCH, MATCH)
+        } else {
+            val bar = a.row(12)
+            bar.setPadding(a.dp(20), 0, a.dp(20), 0)
+            val stages = if (s.wired) arrayOf("USB", "鉴权", "网络", "画面") else arrayOf("蓝牙", "鉴权", "5G 热点", "画面")
+            val known = Session.total(s.prev) > 0
+            for (idx in 0 until Session.STAGES) {
+                val past = s.state != Session.IDLE && idx < s.stage
+                val active = s.state == Session.CONNECTING && idx == s.stage
+                val broken = s.state == Session.FAILED && idx == s.broken
+                val chipBg = when {
+                    broken -> c.badBg
+                    active -> c.sel
+                    past -> c.okBg
+                    else -> c.cardSub
+                }
+                val chipFg = when {
+                    broken -> c.bad
+                    active -> c.selTx
+                    past -> c.okTx
+                    else -> c.mu
+                }
+                val valTxt = when {
+                    broken -> "超时失败"
+                    active -> "进行中..."
+                    past -> "${seconds(s.ms[idx])}s"
+                    known -> "上次 ${seconds(s.prev[idx])}s"
+                    else -> "等待"
+                }
+                val chip = a.col(2, Gravity.CENTER_VERTICAL)
+                chip.background = box(chipBg, a.dp(13).toFloat())
+                chip.setPadding(a.dp(12), 0, a.dp(12), 0)
+                chip.add(a.label(stages[idx], 14, chipFg, 500))
+                chip.add(a.label(valTxt, 17, chipFg, 600))
+                bar.add(chip, 0, 62, 1f)
+            }
+            if (mode.isNotEmpty() && s.state != Session.CONNECTING) {
+                bar.add(a.btn("改成 Wi-Fi") { WifiMode.fix() }, WRAP, 54)
+            }
+            when (s.state) {
+                Session.CONNECTING -> {
+                    bar.add(a.btn("取消") { Link.cancel() }, WRAP, 54)
+                }
+                Session.FAILED -> {
+                    bar.add(a.btn("查看日志", R.drawable.ic_log) { a.show(MainActivity.LOG_PAGE) }, WRAP, 54)
+                    bar.add(a.btn("重试", 0, Btn.PRI) { Link.retry(a) }, WRAP, 54)
+                }
+                else -> {
+                    bar.add(a.btn("连接", 0, Btn.PRI) { Link.retry(a) }, WRAP, 54)
+                }
+            }
+            bottomCard.put(bar, MATCH, MATCH)
         }
     }
 
     val onSession = Runnable { refresh() }
-    body.whileAttached({ Session.listen(onSession); Updater.listen(onSession); WifiMode.onChange = onSession; refresh() },
-        { Session.unlisten(onSession); Updater.unlisten(onSession); WifiMode.onChange = null; body.removeCallbacks(tick); body.removeCallbacks(disarm) })
+    body.whileAttached(
+        { Session.listen(onSession); Updater.listen(onSession); WifiMode.onChange = onSession; refresh() },
+        { Session.unlisten(onSession); Updater.unlisten(onSession); WifiMode.onChange = null; body.removeCallbacks(tick); body.removeCallbacks(disarm) },
+    )
 
-    val two = a.row(10)
-    two.add(a.btn("切换手机", R.drawable.ic_phone) { a.openOverlay(::phonesSheet) }, WRAP, 56)
-    two.add(a.btn("配对新手机", R.drawable.ic_plus) { FlowPage.bluetooth() }, WRAP, 56)
-    return Page(body, two)
+    // 右上角：昼夜快速切换按钮 + 参考图同款合并胶囊「切换手机 | + 配对新手机」
+    val rightActions = a.row(10)
+    val lookToggle = a.btn(if (c.isNight) "白天" else "黑夜", 0, Btn.CTL) {
+        Prefs[Prefs.APPEARANCE] = if (c.isNight) 1 else 2
+    }
+    rightActions.add(lookToggle, WRAP, 52)
+
+    val pill = a.row(0)
+    pill.background = box(c.card, a.dp(26).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
+    val switchPhone = a.row(8, Gravity.CENTER)
+    switchPhone.background = a.pressable(Color.TRANSPARENT, 26)
+    switchPhone.setPadding(a.dp(18), 0, a.dp(18), 0)
+    switchPhone.add(a.icon(R.drawable.ic_phone, c.tx), 20, 20)
+    switchPhone.add(a.label("切换手机", 18, c.tx, 500))
+    switchPhone.setOnClickListener { a.openOverlay(::phonesSheet) }
+
+    val pairPhone = a.row(6, Gravity.CENTER)
+    pairPhone.background = a.pressable(Color.TRANSPARENT, 26)
+    pairPhone.setPadding(a.dp(18), 0, a.dp(18), 0)
+    pairPhone.add(a.icon(R.drawable.ic_plus, c.tx), 18, 18)
+    pairPhone.add(a.label("配对新手机", 18, c.tx, 500))
+    pairPhone.setOnClickListener { FlowPage.bluetooth() }
+
+    pill.add(switchPhone, WRAP, 52)
+    pill.add(View(a).apply { setBackgroundColor(c.cardBd) }, 1, 24)
+    pill.add(pairPhone, WRAP, 52)
+    rightActions.add(pill, WRAP, 52)
+
+    val sub = when (Session.state) {
+        Session.CONNECTED -> "连接成功 · 享受智能驾驶体验"
+        Session.CONNECTING -> "正在建立 CarPlay 连接"
+        Session.FAILED -> "连接遇到问题 · 请查看下方提示"
+        else -> "等待 iPhone 接入 · 支持有线与无线"
+    }
+    return Page(body, rightActions, sub)
 }
-
-private val TITLES = arrayOf("未连接", "连接中", "已连接", "连接失败")
 
 // ---------------------------------------------------------------- 设置
 
@@ -157,7 +325,7 @@ private val LOOKS = arrayOf("自动", "白天", "黑夜")
 internal fun MainActivity.sizeChoice(itemW: Int = 0) =
     Segmented(this, arrayOf("小", "中", "大"), (Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2), itemW) { Prefs[Prefs.UI_SIZE] = it + 1 }
 
-fun commonPage(a: MainActivity): Page = Page(a.col().apply {
+fun commonPage(a: MainActivity): Page = Page(a.col().cardSurface().apply {
     setting("外观", "本应用界面，自动时跟随车灯", a.choice(Prefs.APPEARANCE, LOOKS), true)
     setting("投屏外观", "自动时跟随车灯", a.choice(Prefs.CAR_LOOK, LOOKS))
     setting("界面大小", "重连生效", a.sizeChoice())
@@ -166,7 +334,7 @@ fun commonPage(a: MainActivity): Page = Page(a.col().apply {
     setting("自动连接", "发现上次的手机时自动连接", a.toggle(Prefs.AUTO_CONNECT))
 })
 
-fun displayPage(a: MainActivity): Page = Page(a.col().apply {
+fun displayPage(a: MainActivity): Page = Page(a.col().cardSurface().apply {
     val h = 72
     setting("外观", "本应用界面，自动时跟随车灯", a.choice(Prefs.APPEARANCE, LOOKS), true, h)
     setting("投屏外观", "自动时跟随车灯", a.choice(Prefs.CAR_LOOK, LOOKS), h = h)
@@ -177,7 +345,7 @@ fun displayPage(a: MainActivity): Page = Page(a.col().apply {
     setting("车机底栏", "显示车机的快捷条", a.toggle(Prefs.BOTTOM_BAR), h = h)
 })
 
-fun naviPage(a: MainActivity): Page = Page(a.col().apply {
+fun naviPage(a: MainActivity): Page = Page(a.col().cardSurface().apply {
     val c = Theme.c
     val h = 72
     setting("转向提示", "显示到仪表和 HUD", a.toggle(Prefs.HUD), true, h)
@@ -190,8 +358,8 @@ fun naviPage(a: MainActivity): Page = Page(a.col().apply {
     for (i in BANDS.indices) {
         line()
         val r = a.row(20)
-        r.add(a.label(BANDS[i], 24), 124, WRAP)
-        if (i == now) r.add(a.label("当前 ${Car.speed} km/h", 20, c.selTx, 600))
+        r.add(a.label(BANDS[i], 22), 124, WRAP)
+        if (i == now) r.add(a.label("当前 ${Car.speed} km/h", 18, c.selTx, 600))
         r.space()
         val p = Prefs.LEAD[i]
         r.add(Stepper(a, Prefs[p], "米", 50, 2000, 50) { Prefs[p] = it })
@@ -202,7 +370,7 @@ fun naviPage(a: MainActivity): Page = Page(a.col().apply {
 
 private val BANDS = arrayOf("40 以下", "40 – 80", "80 – 120", "120 以上")
 
-fun mediaPage(a: MainActivity): Page = Page(a.col().apply {
+fun mediaPage(a: MainActivity): Page = Page(a.col().cardSurface().apply {
     val h = 72
     setting("仪表曲目", "歌名和歌手显示到仪表", a.toggle(Prefs.METER_TRACK), true, h)
     // 图标要先有音源名才用得上：音源名关着时不显示那一行
@@ -222,8 +390,8 @@ fun mediaPage(a: MainActivity): Page = Page(a.col().apply {
     setting("语音键", "方向盘语音键叫 Siri 还是车机", a.choice(Prefs.VOICE_KEY, arrayOf("Siri", "车机语音")), h = h)
 })
 
-// 顺序：开机自启、自动连接在最前（用户 2026-12-28），再是怎么连，停用车机自带的应用；屏蔽激活页放最底下（用户 2026-12-27）
-fun basePage(a: MainActivity): Page = Page(a.col().apply {
+// 顺序：开机自启、自动连接在最前（用户 2026-12-28），再是怎么连，停用车机自带的应用；屏蔽激活页与在线更新放最底下
+fun basePage(a: MainActivity): Page = Page(a.col().cardSurface().apply {
     val h = 72
     setting("开机自启", "车机上电后自动打开", a.toggle(Prefs.AUTO_START), true, h)
     setting("自动连接", "发现上次的手机时自动连接", a.toggle(Prefs.AUTO_CONNECT), h = h)
@@ -244,10 +412,10 @@ fun basePage(a: MainActivity): Page = Page(a.col().apply {
     }
     setting("软件更新", updateSub, a.btn(if (avail != null || Updater.stage == UpdateStage.READY) "查看更新" else "检查更新", R.drawable.ic_update, if (avail != null || Updater.stage == UpdateStage.READY) Btn.PRI else Btn.CTL) {
         a.openOverlay(::updateSheet)
-    }.apply { minimumHeight = a.dp(56) }, h = h)
+    }.apply { minimumHeight = a.dp(54) }, h = h)
 })
 
-/** 两列等宽的格子，每格一个 View。 */
+/** 多列等宽的格子，每格一个 View。 */
 fun MainActivity.grid(columns: Int, gap: Int, cellH: Int, cells: List<View>): LinearLayout {
     val g = col(gap)
     var i = 0

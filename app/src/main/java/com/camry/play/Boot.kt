@@ -75,7 +75,8 @@ class Boot : BroadcastReceiver() {
 
         /** 桌面万一来得比我们晚，还是会盖上来。过了这段时间桌面再出来，就是用户按的。 */
         private const val HOME_MS = 10_000L
-        private const val HOME = "ceam.home/.screens.screen.MM_07_02_01 "
+        /** 去掉末尾空格，同时匹配燃油 819B（MM_07_02_01）和混动 813B（MM_07_02_01_813）。 */
+        private const val HOME = "ceam.home/.screens.screen.MM_07_02_01"
 
         /**
          * 收到上电通知的时刻。用开机计时，不用钟表：上电后几秒到几十秒钟表才对准，一跳十几个小时（2026-12-27 实车，被盖住后没回来）。

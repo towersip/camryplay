@@ -134,7 +134,7 @@ class Timeline(ctx: Context) : View(ctx) {
     override fun onDraw(cv: Canvas) {
         val c = Theme.c
         layoutWidths()
-        val r = 10 * d
+        val r = 14 * d
         val h = BOX * d
         val pad = 14 * d
         var x = 0f
@@ -145,12 +145,14 @@ class Timeline(ctx: Context) : View(ctx) {
             var nameColor = c.mu
             when (k) {
                 DONE -> {
-                    fill.color = c.ctl
+                    fill.color = c.card
                     cv.drawRoundRect(x, 0f, x + w, h, r, r, fill)
+                    edge(cv, x, w, h, r, d, c.cardBd)
                 }
                 HOT -> {
                     fill.color = c.sel
                     cv.drawRoundRect(x, 0f, x + w, h, r, r, fill)
+                    edge(cv, x, w, h, r, 1.5f * d, c.ac)
                     fg = c.selTx
                     nameColor = c.selTx
                     tag.color = c.selTx
@@ -169,12 +171,16 @@ class Timeline(ctx: Context) : View(ctx) {
                     postInvalidateDelayed(100)
                 }
                 BAD -> {
+                    fill.color = c.badBg
+                    cv.drawRoundRect(x, 0f, x + w, h, r, r, fill)
                     edge(cv, x, w, h, r, 2 * d, c.bad)
                     fg = c.bad
                     nameColor = c.bad
                 }
                 else -> {
-                    edge(cv, x, w, h, r, d, c.ln)
+                    fill.color = c.cardSub
+                    cv.drawRoundRect(x, 0f, x + w, h, r, r, fill)
+                    edge(cv, x, w, h, r, d, c.cardBd)
                     fg = c.mu
                 }
             }

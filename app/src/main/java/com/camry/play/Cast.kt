@@ -259,9 +259,26 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     @Volatile
     private var call = Iap2Session.NO_CALL
 
+    /** 切回投屏画面；若本应用在后台则一并拉到前台。 */
+    private fun showCarPlayScreen() {
+        main.post {
+            onShow?.run()
+            if (::app.isInitialized && !Video.front && Session.state == Session.CONNECTED) {
+                runCatching {
+                    app.startActivity(
+                        android.content.Intent(app, MainActivity::class.java)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
+            }
+        }
+    }
+
     /**
-     * 方向盘电话键按下、松开：响铃时接听，拨出或通话中挂断。
-     * 投屏时没有电话就吞掉，什么也不做：给原厂的话它会打开蓝牙电话页，盖住投屏。
+     * 方向盘电话键按下、松开：
+     * - 闲时（已连 CarPlay、无电话）：唤出 CarPlay 拨号页面，若当前在设置页同步切回投屏画面；
+     * - 响铃时：接听并切回投屏画面；
+     * - 拨出或通话中（含通话音频流活跃兜底）：挂断。
      * 没在投屏，或者这个电话在车机自己的蓝牙电话上，返回 false，这个键就还归车机。
      */
     fun phoneKey(down: Boolean): Boolean {
@@ -269,11 +286,19 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         if (iap == null || Route.stockCall) return false
         val c = call
         if (c == Iap2Session.NO_CALL) {
-            Logs.core("方向盘电话键按下，没有电话，不管它")
+            if (Audio.inCall) {
+                if (air?.phoneKey(Info.PHONE_DROP) != true) return false
+                Logs.core("方向盘电话键按下，通话音频活跃，已发给手机挂断")
+                return true
+            }
+            air?.requestUi("mobilephone:")
+            showCarPlayScreen()
+            Logs.core("方向盘电话键按下，无电话，已唤出 CarPlay 拨号页并切回投屏")
             return true
         }
         val answer = c == Iap2Session.RINGING
         if (air?.phoneKey(if (answer) Info.PHONE_HOOK else Info.PHONE_DROP) != true) return false
+        if (answer) showCarPlayScreen()
         Logs.core(if (answer) "方向盘电话键按下，已发给手机接听" else "方向盘电话键按下，已发给手机挂断")
         return true
     }

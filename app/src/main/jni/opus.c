@@ -9,6 +9,11 @@
 
 #define APPLICATION_VOIP 2048
 #define SET_BITRATE 4002
+#define SET_COMPLEXITY 4010
+#define SET_INBAND_FEC 4012
+#define SET_PACKET_LOSS_PERC 4014
+#define SET_SIGNAL 4024
+#define SIGNAL_VOICE 3001
 
 static void *(*f_enc_create)(int32_t rate, int channels, int application, int *error);
 static int32_t (*f_encode)(void *enc, const int16_t *pcm, int frame, unsigned char *out, int32_t max);
@@ -53,6 +58,11 @@ JNIEXPORT jlong JNICALL Java_com_camry_play_carplay_Opus_encoderNew(JNIEnv *env,
     void *enc = f_enc_create(rate, 1, APPLICATION_VOIP, &error);
     if (!enc || error) return 0;
     f_enc_ctl(enc, SET_BITRATE, (int32_t)bitrate);
+    /* i.MX6 ARMv7 降复杂度（默认 9~10 改 4）显著减少每包编码耗时，同时开启语音信号优化与抗无线丢包 FEC */
+    f_enc_ctl(enc, SET_COMPLEXITY, (int32_t)4);
+    f_enc_ctl(enc, SET_SIGNAL, (int32_t)SIGNAL_VOICE);
+    f_enc_ctl(enc, SET_INBAND_FEC, (int32_t)1);
+    f_enc_ctl(enc, SET_PACKET_LOSS_PERC, (int32_t)5);
     return (jlong)(intptr_t)enc;
 }
 
