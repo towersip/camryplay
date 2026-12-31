@@ -36,19 +36,19 @@ object UpdateInstaller {
     /** Root 静默覆盖安装并重新打开应用（后台子进程执行，当前进程在安装完成瞬间会被系统重启）。 */
     internal const val CMD_INSTALL_RELAUNCH =
         "( cp $PENDING $STAGE && chmod 644 $STAGE && " +
-            "pm install -r -d $STAGE > $UPDATE_DIR/install.log 2>&1 && " +
+            "{ pm install -r -d $STAGE > $UPDATE_DIR/install.log 2>&1; R=\$?; chmod 644 $UPDATE_DIR/install.log; [ \"\$R\" = 0 ]; } && " +
             "grep -q '^Success' $UPDATE_DIR/install.log && " +
             "rm -f $STAGE $PENDING && am start -n $LAUNCH; " +
-            "rm -f $STAGE ) >/dev/null 2>&1 &"
+            "rm -f $STAGE $PENDING ) >/dev/null 2>&1 &"
 
     /** Root 静默覆盖安装并走先锋诊断服务安全重启车机（INSTALL.md 推荐的升级后重启流程）。 */
     internal const val CMD_INSTALL_REBOOT =
         "( cp $PENDING $STAGE && chmod 644 $STAGE && " +
-            "pm install -r -d $STAGE > $UPDATE_DIR/install.log 2>&1 && " +
+            "{ pm install -r -d $STAGE > $UPDATE_DIR/install.log 2>&1; R=\$?; chmod 644 $UPDATE_DIR/install.log; [ \"\$R\" = 0 ]; } && " +
             "grep -q '^Success' $UPDATE_DIR/install.log && " +
             "rm -f $STAGE $PENDING && sleep 1 && " +
             "service call $DIAG 25 s16 $DIAG; " +
-            "rm -f $STAGE ) >/dev/null 2>&1 &"
+            "rm -f $STAGE $PENDING ) >/dev/null 2>&1 &"
 
     /** 测试里可替换。 */
     internal var rootRunner: (String) -> String? = Root::run
@@ -131,16 +131,17 @@ object UpdateInstaller {
             val pm = context.packageManager
             val targets = pm.queryIntentActivities(intent, 0)
             val launch = if (targets.isNotEmpty()) {
-                for (t in targets) {
-                    context.grantUriPermission(t.activityInfo.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
                 intent
             } else {
                 Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, UpdateApkProvider.MIME_APK)
+                    clipData = ClipData.newRawUri("CamryPlay Update", uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+            }
+            for (t in pm.queryIntentActivities(launch, 0)) {
+                context.grantUriPermission(t.activityInfo.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(launch)
             Logs.core("已调起系统安装器：${apkFile.name}")

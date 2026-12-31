@@ -223,6 +223,7 @@ object UpdateClient {
         accept: String,
         openConnection: (URL) -> URLConnection,
     ): HttpURLConnection {
+        val allowHttp = startUrl.startsWith("http://", ignoreCase = true)
         var current = URL(startUrl)
         for (hop in 0..MAX_REDIRECTS) {
             val conn = openConnection(current) as? HttpURLConnection
@@ -243,7 +244,13 @@ object UpdateClient {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) throw IOException("重定向缺少目标地址")
-                current = URL(current, loc)
+                val next = URL(current, loc)
+                if (!allowHttp && current.protocol.equals("https", ignoreCase = true) &&
+                    !next.protocol.equals("https", ignoreCase = true)
+                ) {
+                    throw IOException("拒绝从 HTTPS 重定向降级到非安全协议")
+                }
+                current = next
                 continue
             }
             return conn

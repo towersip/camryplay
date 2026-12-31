@@ -73,14 +73,19 @@ class UpdateApkProvider : ContentProvider() {
         fun uriFor(context: Context, apkFile: File): Uri {
             val root = UpdateDownloadCache.root(context).canonicalFile
             val target = apkFile.canonicalFile
-            val rel = target.path.removePrefix(root.path + File.separator).replace(File.separatorChar, '/')
-            require(rel != target.path && rel.count { it == '/' } == 1 && rel.endsWith(".apk", ignoreCase = true)) {
+            val parent = target.parentFile
+            require(
+                parent != null &&
+                    parent.parentFile == root &&
+                    target.name.endsWith(".apk", ignoreCase = true),
+            ) {
                 "安装包不在受控缓存目录中"
             }
             return Uri.Builder()
                 .scheme("content")
                 .authority("${context.packageName}.update-apks")
-                .appendEncodedPath(rel)
+                .appendPath(parent.name)
+                .appendPath(target.name)
                 .build()
         }
     }

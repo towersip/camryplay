@@ -31,7 +31,10 @@ object Demo {
                 else -> Wired.start(a, it)
             }
         }
-        if (i.hasExtra("night")) Car.night = i.getIntExtra("night", 0) != 0
+        if (i.hasExtra("night")) {
+            Prefs[Prefs.APPEARANCE] = 0
+            Car.night = i.getIntExtra("night", 0) != 0
+        }
         when (i.getStringExtra("demo")) {
             "idle" -> {
                 Session.end()
@@ -100,6 +103,9 @@ object Demo {
             Car.title = "海边的周末"
             Car.artist = "木吉他合集"
             Car.album = "夏日公路"
+            Car.playing = true
+            Car.elapsedMs = 84_000L
+            Car.durationMs = 232_000L
             Car.speed = 62
         }
         if (i.hasExtra("tab")) a.debugTab = i.getIntExtra("tab", 0)

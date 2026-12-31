@@ -10,7 +10,12 @@ package com.camry.play.carplay
  * 3. 两边时钟有一点点差：时间长了垫底会慢慢涨上去或者掉下来。偏得多了就把播放速率调千分之几拉回来
  *    （最多千分之三，听不出音高变化），回到正常范围就恢复原速，平时不做任何重采样。
  */
-class Playout(private val rate: Int, val target: Int, private val realtime: Boolean = false) {
+class Playout(
+    private val rate: Int,
+    val target: Int,
+    private val realtime: Boolean = false,
+    private val dropCapFrames: Long = 0L,
+) {
     /** 已经交给系统的帧数（含补的静音）。 */
     var written = 0L
         private set
@@ -37,9 +42,9 @@ class Playout(private val rate: Int, val target: Int, private val realtime: Bool
      * 提示调用方跳过这一帧的 AudioTrack 写入（Opus 仍照常解码以保持状态），把延迟立刻拉回垫底。
      */
     fun shouldDrop(head: Long): Boolean {
-        if (!realtime || !started) return false
+        if (!realtime || !started || head <= 0L) return false
         val queued = (written - head).coerceAtLeast(0L)
-        val cap = maxOf(target * 3L, rate * 90L / 1000L)
+        val cap = maxOf(target * 3L, rate * 90L / 1000L, dropCapFrames)
         if (queued > cap) {
             trimmed++
             level = queued.toFloat()
@@ -70,11 +75,11 @@ class Playout(private val rate: Int, val target: Int, private val realtime: Bool
             return target - now
         }
         if (realtime) {
-            // 通话与 Siri 对延迟敏感：更快平滑与收敛（最高加速 2.4%、减速 1.6%），数秒内消化积压
+            // 通话与 Siri 对延迟敏感：更快平滑与收敛（±1.2% 以内，避免明显变调），数秒内消化积压
             level += (now - level) / 8f
             val off = level - target
             val unit = maxOf(target / 4f, 1f)
-            val want = (off / unit).toInt().coerceIn(-8, 12)
+            val want = (off / unit).toInt().coerceIn(-6, 6)
             if (steps == 0) {
                 if (want >= 1 || want <= -2) steps = want
             } else if (want == 0) {

@@ -267,16 +267,17 @@ class UpdateTest {
     fun apkProviderRejectsTraversalAndNonApk() {
         val ctx = RuntimeEnvironment.getApplication()
         val dir = UpdateDownloadCache.begin(ctx)
-        val apk = File(dir, "CamryPlay.apk").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val apk = File(dir, "CamryPlay 测试 #1.apk").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
         val uri = UpdateApkProvider.uriFor(ctx, apk)
         assertTrue(uri.toString().startsWith("content://${ctx.packageName}.update-apks/"))
 
         val provider = Robolectric.setupContentProvider(UpdateApkProvider::class.java, "${ctx.packageName}.update-apks")
         val cursor = provider.query(uri, null, null, null, null)
         assertTrue(cursor.moveToFirst())
-        assertEquals("CamryPlay.apk", cursor.getString(0))
+        assertEquals("CamryPlay 测试 #1.apk", cursor.getString(0))
         assertEquals(4L, cursor.getLong(1))
         cursor.close()
+        provider.openFile(uri, "r").close()
 
         var denied = false
         try {
@@ -305,7 +306,23 @@ class UpdateTest {
         assertNull(UpdateInstaller.installWithRoot(ctx, apk, rebootAfter = true))
         assertEquals(1, ran.size)
         assertEquals(UpdateInstaller.CMD_INSTALL_REBOOT, ran[0])
-        assertTrue(ran[0].contains("pm install -r -d") && ran[0].contains("grep -q '^Success'") && ran[0].contains("IDiagProxy"))
+        assertTrue(ran[0].contains("pm install -r -d") && ran[0].contains("chmod 644") && ran[0].contains("grep -q '^Success'") && ran[0].contains("IDiagProxy"))
+        assertTrue(UpdateInstaller.CMD_INSTALL_RELAUNCH.contains("chmod 644") && UpdateInstaller.CMD_INSTALL_RELAUNCH.contains("rm -f /data/local/tmp/camryplay-update.apk /data/data/"))
+    }
+
+    @Test
+    fun silentCheckDoesNotClobberReadyOrInstallingState() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val dir = UpdateDownloadCache.begin(ctx)
+        val apk = File(dir, "local.apk").apply { writeBytes(byteArrayOf(0x50, 0x4B)) }
+        Updater.acceptLocalApk(dir, com.camry.play.update.VerifiedApk(apk, "0.2.19", 57, "a".repeat(64), null))
+        assertEquals(UpdateStage.READY, Updater.stage)
+        var called = false
+        Updater.connectionFactory = { _ -> { _ -> called = true; throw IllegalStateException("should not run") } }
+        Updater.check(ctx, silent = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("READY 状态下静默检查不得覆盖已就绪更新包", called)
+        assertEquals(UpdateStage.READY, Updater.stage)
     }
 
     @Test

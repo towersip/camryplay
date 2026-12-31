@@ -126,7 +126,7 @@
 
 ## 安装
 
-安装包在 **[Releases](https://github.com/camryplay/camryplay/releases/latest)** 下载，每个版本都带更新说明。
+安装包在 **[Releases](https://github.com/towersip/camryplay/releases/latest)** 下载，每个版本都带更新说明与车机端在线升级清单（`latest.json`）。
 
 完整步骤见 **[INSTALL.md](INSTALL.md)**，里面有备份、没有电脑时的办法、恢复原车和常见问题。大致过程：
 
@@ -185,9 +185,26 @@ apksigner sign --ks 你的密钥.jks --v4-signing-enabled false --out CamryPlay.
 
 日志里有手机名、蓝牙地址、路名这类信息，提交前先删掉。
 
-## 感谢
+## 开源项目与致谢
 
-- 感谢 [DiPlay for Camry](https://github.com/ppxpp/DiPlay-for-Camry) 和它的上游 [DiPlay](https://github.com/shihabal3amri/DiPlay)
+本项目基于开源/源码公开项目二次开发，车机端保持**零第三方 UI/网络运行时依赖**（仅打包 Kotlin 标准库，加解密与音频编解码动态加载车机系统自带库）。向以下项目与社区致谢：
+
+### 上游与参考项目
+- **[CamryPlay（上游原项目）](https://github.com/camryplay/camryplay)** — 本仓库核心代码基础（CarPlay 有线/无线协议栈、先锋车机仪表/HUD/方控/蓝牙/USB 适配，PolyForm Noncommercial License 1.0.0）
+- **[DiPlay for Camry](https://github.com/ppxpp/DiPlay-for-Camry)** — 在线升级（OTA）架构、清单规范、局域网/热点传包升级与八代凯美瑞适配参考
+- **[DiPlay](https://github.com/shihabal3amri/DiPlay)** — DiPlay 上游项目
+
+### 运行时与系统动态库
+- **[Kotlin Standard Library](https://github.com/JetBrains/kotlin)**（Apache License 2.0）— 唯一打包进 APK 的语言标准库
+- **[libopus](https://github.com/xiph/opus)**（BSD-3-Clause）— 运行时动态加载车机系统自带 `/system/lib/libopus.so`，用于 CarPlay 通话与 Siri 语音编解码
+- **[OpenSSL](https://github.com/openssl/openssl) / [BoringSSL](https://boringssl.googlesource.com/boringssl/)** — 运行时动态加载车机系统自带 `libcrypto.so`，用于配对与加密通道运算
+
+### 构建与自动化测试工具（不打入安装包）
+- **[Gradle](https://github.com/gradle/gradle)**（Apache License 2.0）— 项目构建系统
+- **[JUnit 4](https://github.com/junit-team/junit4)**（EPL-1.0）— 单元测试框架
+- **[Robolectric](https://github.com/robolectric/robolectric)**（MIT / Apache-2.0）— 离线 1280×720 界面渲染与端到端交互测试
+
+### 社区贡献者
 - 感谢帮忙在实车上测试、录视频、发日志的车友。
 - 感谢以下朋友的帮助，排名不分先后：
   - [@Radishsss](https://github.com/Radishsss)

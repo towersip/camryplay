@@ -9,6 +9,7 @@ import android.widget.BaseAdapter
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import com.camry.play.BuildConfig
 import com.camry.play.LogRing
 import com.camry.play.Logs
 import com.camry.play.MainActivity
@@ -53,6 +54,8 @@ fun logPage(a: MainActivity): Page {
         }
     }
     val list = ListView(a)
+    list.setPadding(0, a.dp(4), 0, 0)
+    list.clipToPadding = true
     list.divider = ColorDrawable(c.ln)
     list.dividerHeight = maxOf(1, a.dp(1))
     list.selector = ColorDrawable(0)
@@ -77,22 +80,29 @@ fun logPage(a: MainActivity): Page {
     }
     val onLog = Runnable { if (!paused) load() }
 
-    val body = a.col()
-    body.add(list, MATCH, 0, 1f)
+    val body = a.col(12)
+    val sw = maxOf(1, (a.dpf(1.5f) + 0.5f).toInt())
+    val listCard = android.widget.FrameLayout(a).apply {
+        background = box(c.card, a.dp(22).toFloat(), sw, c.cardBd)
+        elevateCard(2.5f)
+        setPadding(a.dp(22), a.dp(6), a.dp(22), a.dp(6))
+        put(list, MATCH, MATCH)
+    }
+    body.add(listCard, MATCH, 0, 1f)
     val foot = a.row()
-    foot.add(a.label("调试模式", 22, c.mu))
+    foot.add(a.label("调试模式", 21, c.mu))
     foot.add(a.toggle(Prefs.DEBUG), ml = 14)
-    foot.add(counts, 0, WRAP, 1f, ml = 24)
+    foot.add(counts, 0, WRAP, 1f, ml = 20)
     val pause = a.btn("暂停", R.drawable.ic_pause)
     pause.setOnClickListener {
         paused = !paused
         pause.set(if (paused) "继续" else "暂停", if (paused) R.drawable.ic_play else R.drawable.ic_pause)
         if (!paused) load()
     }
-    foot.add(pause, WRAP, 60)
-    if (debug) foot.add(a.btn("导出", R.drawable.ic_export) { a.openOverlay(::exportSheet) }, WRAP, 60, ml = 8)
-    foot.add(a.btn("清空", R.drawable.ic_trash) { Logs.clear() }, WRAP, 60, ml = 8)
-    body.add(foot, MATCH, 68, mt = 8)
+    foot.add(pause, WRAP, 56)
+    if (debug) foot.add(a.btn("导出", R.drawable.ic_export) { a.openOverlay(::exportSheet) }, WRAP, 56, ml = 8)
+    foot.add(a.btn("清空", R.drawable.ic_trash) { Logs.clear() }, WRAP, 56, ml = 8)
+    body.add(foot, MATCH, 62)
 
     body.whileAttached({
         Logs.onChange = onLog
@@ -100,10 +110,16 @@ fun logPage(a: MainActivity): Page {
         list.setSelection(adapter.count - 1)
     }, { Logs.onChange = null })
 
-    val pick = if (!debug) null else Segmented(a, arrayOf("核心", "全部"), 0) {
-        coreOnly = it == 0
-        load()
-        list.setSelection(adapter.count - 1)
+    val rightBar = a.row(10)
+    if (debug) {
+        rightBar.add(Segmented(a, arrayOf("核心", "全部"), 0) {
+            coreOnly = it == 0
+            load()
+            list.setSelection(adapter.count - 1)
+        })
     }
-    return Page(body, pick)
+    if (BuildConfig.DEBUG_PAGE) {
+        rightBar.add(a.btn("硬件自检", R.drawable.ic_pulse) { a.show(MainActivity.DEBUG_PAGE) }, WRAP, 48)
+    }
+    return Page(body, if (rightBar.childCount > 0) rightBar else null)
 }

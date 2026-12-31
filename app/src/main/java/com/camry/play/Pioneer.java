@@ -79,8 +79,8 @@ final class Pioneer {
     private SettingServerController setting;
     private MeterServiceListener meterListener;
     private WeakReference<MeterServiceListener> meterRef;
-    private final MeterNaviInfo navi = new MeterNaviInfo();
-    private final MeterAudioIQTInfo track = new MeterAudioIQTInfo();
+    private MeterNaviInfo navi;
+    private MeterAudioIQTInfo track;
 
     private MiscController misc;
     // 监听器自己拿着：车机那边只存弱引用，我们不拿着它就被回收了
@@ -101,6 +101,8 @@ final class Pioneer {
     void openMeter() {
         setting = SettingServerController.getInstance();
         meter = MeterServiceController.getInstance();
+        navi = new MeterNaviInfo();
+        track = new MeterAudioIQTInfo();
     }
 
     /**

@@ -42,7 +42,7 @@ private class ProgressBarView(ctx: Context) : View(ctx) {
         paint.color = Theme.c.ctl2
         canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), r, r, paint)
         if (percent > 0) {
-            paint.color = Theme.c.ac
+            paint.color = Theme.c.ok
             val fill = maxOf(height.toFloat(), width * percent / 100f)
             canvas.drawRoundRect(0f, 0f, minOf(width.toFloat(), fill), height.toFloat(), r, r, paint)
         }
@@ -96,8 +96,8 @@ fun updateSheet(a: MainActivity): View {
     val clientId = UpdateStore.clientId(a)
     titleBox.add(a.label("当前 CamryPlay ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 设备 ID $clientId", 19, c.mu))
     head.add(titleBox, 0, WRAP, 1f)
-    head.add(a.btn("更新源", R.drawable.ic_sliders, Btn.CTL2) { a.openOverlay(::updateSourceSheet) }, WRAP, 54)
-    head.add(a.btn("手机传包", R.drawable.ic_phone, Btn.CTL2) { a.openOverlay(::uploadSheet) }, WRAP, 54)
+    val sourceBtn = head.add(a.btn("更新源", R.drawable.ic_sliders, Btn.CTL2) { a.openOverlay(::updateSourceSheet) }, WRAP, 54)
+    val uploadBtn = head.add(a.btn("手机传包", R.drawable.ic_phone, Btn.CTL2) { a.openOverlay(::uploadSheet) }, WRAP, 54)
     body.add(head, MATCH, WRAP, mb = 16)
     body.line()
 
@@ -130,7 +130,7 @@ fun updateSheet(a: MainActivity): View {
     notesCard.background = box(c.bg, a.dp(10).toFloat())
     notesCard.setPadding(a.dp(18), a.dp(14), a.dp(18), a.dp(14))
     val notesText = TextView(a).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19f)
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.dpf(19f))
         setTextColor(c.tx)
         setLineSpacing(a.dp(4).toFloat(), 1f)
     }
@@ -147,9 +147,10 @@ fun updateSheet(a: MainActivity): View {
     body.add(foot, MATCH, WRAP, mt = 20)
 
     var armedRoot = false
+    lateinit var renderFn: () -> Unit
     val disarmRoot = Runnable {
         armedRoot = false
-        if (body.isAttachedToWindow) a.openOverlay(::updateSheet)
+        if (body.isAttachedToWindow) renderFn()
     }
 
     fun sourceSummary(): String {
@@ -167,6 +168,10 @@ fun updateSheet(a: MainActivity): View {
         chSeg.sel = UpdateStore.channel(a).ordinal
         chSeg.isEnabled = !busy
         chSeg.alpha = if (busy) 0.5f else 1f
+        sourceBtn.isEnabled = !busy
+        sourceBtn.alpha = if (busy) 0.5f else 1f
+        uploadBtn.isEnabled = !busy
+        uploadBtn.alpha = if (busy) 0.5f else 1f
         sourceLine.text = sourceSummary()
 
         progressBar.visibility = if (st == UpdateStage.DOWNLOADING) View.VISIBLE else View.GONE
@@ -290,6 +295,7 @@ fun updateSheet(a: MainActivity): View {
         }
     }
 
+    renderFn = ::render
     val listener = Runnable { if (body.isAttachedToWindow) render() }
     body.whileAttached(
         { Updater.listen(listener); render() },
@@ -310,7 +316,7 @@ fun updateSourceSheet(a: MainActivity): View {
     val input = EditText(a).apply {
         setText(UpdateStore.customSource(a))
         hint = if (BuildConfig.UPDATE_API_BASE_URL.isNotEmpty()) BuildConfig.UPDATE_API_BASE_URL else "github:${BuildConfig.UPDATE_GITHUB_REPO}"
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22f)
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.dpf(22f))
         setTextColor(c.tx)
         setHintTextColor(c.mu)
         typeface = Typeface.MONOSPACE
@@ -399,13 +405,18 @@ fun uploadSheet(a: MainActivity): View {
             state.text = "热点已就绪 · 也可让车机与手机连同一 Wi-Fi"
             state.setTextColor(c.mu)
         } else {
-            val ip = addrs.firstOrNull() ?: Hotspot.ADDRESS
+            val ip = if (joinedHotspot) {
+                Hotspot.ADDRESS
+            } else {
+                addrs.firstOrNull { it != Hotspot.ADDRESS } ?: addrs.firstOrNull() ?: Hotspot.ADDRESS
+            }
+            val extras = addrs.filter { it != ip }
             val url = "http://$ip:$port"
             code.text = url
             under.text = "$ip:$port"
             title.text = "第 2 步：扫码上传 APK"
             hint.text = "用手机相机扫码或浏览器打开左侧地址，选择同签名的新版 APK 上传"
-            state.text = if (addrs.size > 1) "备用地址：${addrs.drop(1).joinToString(" / ") { "$it:$port" }}" else "等待手机上传中（关闭此页即停用）"
+            state.text = if (extras.isNotEmpty()) "备用地址：${extras.joinToString(" / ") { "$it:$port" }}" else "等待手机上传中（关闭此页即停用）"
             state.setTextColor(c.ok)
         }
     }

@@ -142,10 +142,14 @@ class ScreensTest {
         return find(a.window.decorView)!!
     }
 
-    /** 整屏时除了「导航」「媒体」「基础」（行数多，要滑）每一页都放得下，不会滑。 */
+    /** 整屏时首页、常用页和调试页放得下，不滚动；含实时预览与多分组卡片的设置页（显示/导航/媒体/系统）正常上下滑动，且滚动区严格裁切防遮挡顶栏。 */
     @Test
     fun pagesFitOnTheFullScreen() {
-        for (p in 0..6) if (p !in 3..5) assertFalse("第 $p 页", scroller(p).canScrollVertically(1))
+        for (p in intArrayOf(0, 1, 6)) {
+            val s = scroller(p)
+            assertTrue("滚动容器必须开启 clipChildren 防止遮挡顶栏", s.clipChildren && s.clipToPadding)
+            assertFalse("第 $p 页", s.canScrollVertically(1))
+        }
     }
 
     /** 矮一截（显示着顶栏）时放不下的页能滑到底，最后一行露全。 */
@@ -339,22 +343,22 @@ class ScreensTest {
         assertFalse(active(b))
     }
 
-    /** 不滑就该放得下的页（「导航」「媒体」「基础」要滑，见 [tallPageScrollsToTheEnd]）：显示着顶栏（车机上 71 像素）时最后一行也要整行看得见。 */
+    /** 显示着顶栏（车机上 71 像素）时，常用设置页最后一行仍整行看得见。 */
     @Test
     fun longPagesFitUnderTheTopBar() {
         val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         MainActivity::class.java.getDeclaredField("topBar").apply { isAccessible = true }.setInt(a, 71)
         Prefs[Prefs.TOP_BAR] = 1
         val page = MainActivity::class.java.getDeclaredField("content").apply { isAccessible = true }.get(a) as ViewGroup
-        for ((i, h) in listOf(1 to 84, 2 to 72)) {
-            a.show(i)
-            shadowOf(Looper.getMainLooper()).idle()
-            val rows = (page.getChildAt(0) as ScrollView).getChildAt(0) as ViewGroup
-            val last = rows.getChildAt(rows.childCount - 1)
-            assertEquals(720 - 71 - 26 - 28 - 80, page.height)
-            assertEquals("第 $i 页最后一行没被压扁", h, last.height)
-            assertTrue("第 $i 页最后一行到 ${last.bottom}，只有 ${page.height}", last.bottom <= page.height)
-        }
+        a.show(1)
+        shadowOf(Looper.getMainLooper()).idle()
+        val sv = page.getChildAt(0) as ScrollView
+        val padWrap = sv.getChildAt(0) as ViewGroup
+        val rows = padWrap.getChildAt(0) as ViewGroup
+        val last = rows.getChildAt(rows.childCount - 1)
+        assertEquals(720 - 71 - MainActivity.HEAD_H - 1, page.height)
+        assertEquals("常用页最后一行没被压扁", 72, last.height)
+        assertTrue("常用页最后一行到 ${padWrap.paddingTop + last.bottom}，只有 ${page.height}", padWrap.paddingTop + last.bottom <= page.height)
         Prefs[Prefs.TOP_BAR] = 0
     }
 
@@ -533,5 +537,149 @@ class ScreensTest {
             offered.setLong(null, 0)
             Session.end()
         }
+    }
+
+    /** 端到端功能回归：验证程序坞、昼夜切换、首页快捷入口、媒体控制、二次确认断开、各设置项、弹窗与返回键全部正常。 */
+    @Test
+    fun allInteractiveFlowsWorkEndToEnd() {
+        val main = shadowOf(Looper.getMainLooper())
+        Prefs.init(org.robolectric.RuntimeEnvironment.getApplication())
+        Prefs[Prefs.APPEARANCE] = 2
+        Prefs[Prefs.METER_NAME] = 0
+        Prefs[Prefs.DEBUG] = 1
+        Logs.clear()
+
+        val controller = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(Intent.ACTION_MAIN)
+                .putExtra("demo", "ok")
+                .putExtra("page", 0)
+                .putExtra("key", 1)
+                .putExtra("night", 1),
+        ).setup()
+        val a = controller.get()
+        main.idle()
+
+        fun findExact(text: String): List<View> {
+            val out = ArrayList<View>()
+            a.window.decorView.findViewsWithText(out, text, View.FIND_VIEWS_WITH_TEXT)
+            return out.filter { it is TextView && it.text.toString() == text }
+        }
+
+        fun clickClickableAncestor(v: View) {
+            var cur: View? = v
+            while (cur != null && !cur.isClickable) cur = cur.parent as? View
+            assertTrue("找不到可点击父容器", cur != null && cur.performClick())
+            main.idle()
+        }
+
+        fun hasOverlay(): Boolean =
+            MainActivity::class.java.getDeclaredField("overlay").apply { isAccessible = true }.get(a) != null
+
+        fun isProjectionActive(): Boolean =
+            MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }.get(a)
+                .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
+
+        // 1) 左侧 Dock 6 枚入口逐一点击切换
+        val dockTargets = listOf("导航" to 3, "媒体" to 4, "显示" to 2, "设置" to 5, "诊断" to 7, "首页" to 0)
+        for ((label, expectedPage) in dockTargets) {
+            clickClickableAncestor(findExact(label).first())
+            assertEquals("点击 Dock[$label]", expectedPage, a.page)
+        }
+
+        // 2) 首页快捷入口 + 返回首页（左下分屏键与返回键）
+        clickClickableAncestor(findExact("导航 HUD").first())
+        assertEquals(3, a.page)
+        val lead0Before = Prefs[Prefs.LEAD[0]]
+        clickClickableAncestor(findExact("+").first())
+        assertEquals("分车速提前距离 +50m", (lead0Before + 50).coerceIn(50, 2000), Prefs[Prefs.LEAD[0]])
+        clickClickableAncestor(findExact("−").first())
+        assertEquals("分车速提前距离 -50m", lead0Before, Prefs[Prefs.LEAD[0]])
+        @Suppress("DEPRECATION")
+        a.onBackPressed()
+        main.idle()
+        assertEquals("按返回键回到首页", 0, a.page)
+
+        // 3) 媒体页：切换「仪表音源名改为 CarPlay」动态显示/隐藏「仪表图标」（GONE 视图不会出现在 findViewsWithText）
+        a.show(4)
+        main.idle()
+        assertTrue("默认隐藏仪表图标", findExact("仪表图标").isEmpty())
+        clickClickableAncestor(findExact("仪表音源名改为 CarPlay").first())
+        assertEquals(1, Prefs[Prefs.METER_NAME])
+        assertTrue("开启后显示仪表图标", findExact("仪表图标").isNotEmpty())
+        clickClickableAncestor(findExact("仪表音源名改为 CarPlay").first())
+        assertEquals(0, Prefs[Prefs.METER_NAME])
+        assertTrue("关闭后重新隐藏仪表图标", findExact("仪表图标").isEmpty())
+
+        // 4) 系统设置页 -> 软件更新弹窗 -> 更新源弹窗 -> 手机传包弹窗 -> 关闭
+        a.show(5)
+        main.idle()
+        clickClickableAncestor(findExact("检查更新").first())
+        assertTrue("打开软件更新弹窗", hasOverlay())
+        clickClickableAncestor(findExact("更新源").first())
+        assertTrue("打开更新源弹窗", hasOverlay() && findExact("配置更新源").isNotEmpty())
+        clickClickableAncestor(findExact("返回").first())
+        assertTrue("返回软件更新弹窗", hasOverlay() && findExact("更新通道").isNotEmpty())
+        clickClickableAncestor(findExact("手机传包").first())
+        assertTrue(
+            "打开手机传包弹窗并启动传包服务",
+            hasOverlay() && com.camry.play.update.UpdateUploadServer.running && findExact("返回").isNotEmpty(),
+        )
+        clickClickableAncestor(findExact("关闭").first())
+        assertFalse("关闭弹窗", hasOverlay())
+        assertFalse("关闭传包弹窗后停止服务", com.camry.play.update.UpdateUploadServer.running)
+
+        // 5) 日志页 -> 硬件诊断 3 个标签页 -> 返回日志页
+        a.show(7)
+        main.idle()
+        clickClickableAncestor(findExact("硬件自检").first())
+        assertEquals(6, a.page)
+        clickClickableAncestor(findExact("导航 → HUD").first())
+        assertEquals(1, a.debugTab)
+        clickClickableAncestor(findExact("音乐 → 仪表").first())
+        assertEquals(2, a.debugTab)
+        clickClickableAncestor(findExact("车机状态").first())
+        assertEquals(0, a.debugTab)
+        clickClickableAncestor(findExact("日志").first())
+        assertEquals(7, a.page)
+
+        // 6) 首页：切换手机弹窗 + 昼夜切换 + 断开连接二次确认 + 进入投屏
+        a.show(0)
+        main.idle()
+        clickClickableAncestor(findExact("切换手机").first())
+        assertTrue("打开切换手机弹窗", hasOverlay())
+        clickClickableAncestor(findExact("完成").first())
+        assertFalse("关闭切换手机弹窗", hasOverlay())
+
+        assertTrue("初始黑夜", Theme.c === Theme.night)
+        Prefs[Prefs.APPEARANCE] = 1
+        main.idle()
+        assertTrue("切到白天", Theme.c === Theme.day)
+        Prefs[Prefs.APPEARANCE] = 2
+        main.idle()
+        assertTrue("切回黑夜", Theme.c === Theme.night)
+
+        // 断开连接二次确认：点第一次只进入确认态不立即断开，3 秒超时后自动复原
+        clickClickableAncestor(findExact("断开连接").first())
+        assertTrue("首次点击变成确认断开", findExact("确认断开").isNotEmpty())
+        assertEquals("未二次确认前保持连接", Session.CONNECTED, Session.state)
+        main.idleFor(Duration.ofSeconds(4))
+        assertTrue("超时自动复原为断开连接", findExact("断开连接").isNotEmpty())
+
+        // 点击进入投屏 -> 激活投屏画面 -> 三指快捷面板打开并关闭
+        clickClickableAncestor(findExact("进入投屏").first())
+        assertTrue("点击进入投屏生效", isProjectionActive())
+        a.openOverlay { com.camry.play.ui.quickSheet(it) }
+        main.idle()
+        assertTrue("打开快捷面板", hasOverlay())
+        @Suppress("DEPRECATION")
+        a.onBackPressed()
+        main.idle()
+        assertFalse("返回键关闭快捷面板", hasOverlay())
+
+        controller.pause().stop().destroy()
+        Session.end()
+        Prefs[Prefs.DEBUG] = 0
+        Prefs[Prefs.APPEARANCE] = 0
     }
 }

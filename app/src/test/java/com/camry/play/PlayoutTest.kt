@@ -132,16 +132,23 @@ class PlayoutTest {
     @Test
     fun realtimeCallCapsLatencyAndCatchesUpQuickly() {
         val callTarget = rate * 30 / 1000          // 30 ms
-        val p = Playout(rate, callTarget, realtime = true)
+        val p = Playout(rate, callTarget, realtime = true, dropCapFrames = (rate * 110 / 1000).toLong())
         p.before(0, 0)
-        // 模拟无线突发涌入 120ms 语音数据：超出 90ms 上限后主动丢旧帧控延迟
-        p.wrote(rate * 120 / 1000)
-        assertTrue("积压 120ms 应触发控延迟丢帧", p.shouldDrop(0))
+        // 音轨尚未真正起播（head == 0）时绝不能丢包，防止 minBufferSize > 90ms 时永久静音死锁
+        p.wrote(rate * 150 / 1000)
+        assertTrue("未起播（head == 0）时不应丢包", !p.shouldDrop(0))
+        assertEquals(0, p.trimmed)
+        // 起播（head > 0）后，未超过自定义起播底线 110ms 不丢包；超过后才主动丢旧帧控延迟
+        val head100 = (rate * 50 / 1000).toLong()   // queued = 100ms <= 110ms
+        assertTrue("未超 dropCapFrames 时不应丢包", !p.shouldDrop(head100))
+        val head20 = (rate * 20 / 1000).toLong()    // queued = 130ms > 110ms
+        assertTrue("起播后积压超限应触发控延迟丢帧", p.shouldDrop(head20))
         assertEquals(1, p.trimmed)
-        // 消耗回 40ms 后不再丢帧，并快速提速追回 30ms 垫底（明显高于音乐 0.3% 上限）
-        val head = (rate * 80 / 1000).toLong()
+        // 消耗回 40ms 后不再丢帧，并快速提速追回 30ms 垫底（明显高于音乐 0.3%，且不超过 1.2% 避免变调）
+        val head = (rate * 110 / 1000).toLong()     // queued = 40ms
         assertTrue(!p.shouldDrop(head))
         repeat(16) { p.before(head, 0) }
         assertTrue("实时通话应提速收敛，当前 ${p.speed}", p.speed > rate + rate * 3 / 1000)
+        assertTrue("实时通话提速应控制在 1.2% 内，当前 ${p.speed}", p.speed <= rate + rate * 6 / 500)
     }
 }

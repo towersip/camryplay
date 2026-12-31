@@ -1,7 +1,7 @@
 package com.camry.play.ui
 
 /**
- * 新版 CarPlay 通透座舱双模式色板（零高斯模糊，纯原生 GradientDrawable / Canvas 绘制）。
+ * 真实 iOS 18 CarPlay 双模式色板（深邃石墨黑夜 + 钛银珍珠白昼，搭配纯 Canvas 流光丝带壁纸，零高斯模糊）。
  * 保留所有基础色位字段名（bg / ctl / ac / ok 等）兼容全项目弹窗与控件。
  */
 class Palette(
@@ -21,38 +21,45 @@ class Palette(
 object Theme {
     private fun c(v: Long) = v.toInt()
 
-    /** 白天模式：晴空冰蓝通透风（#F3F7FD → #D7E6FA + 高洁白卡片 + #2684FF 苹果蓝） */
+    /**
+     * 白天模式：真实 iOS CarPlay 钛银珍珠白 + 曜石黑主按钮（告别蓝色按钮）
+     * 主按钮/选中胶囊采用苹果高对比曜石黑 #1C1D22 + 纯白字，连接与开关采用 CarPlay 原生苹果绿。
+     */
     val day = Palette(
         isNight = false,
-        bg = c(0xFFEBF1FA), bgTop = c(0xFFF3F7FD), bgMid = c(0xFFE4EEFB), bgEnd = c(0xFFD7E6FA),
-        rail = c(0xFFF4F7FD), railLn = c(0xFFDCE5F4),
-        card = c(0xFFF9FBFF), cardSub = c(0xFFF0F5FC), cardBd = c(0xFFDDE6F5), chev = c(0xFF8E9BB0),
-        heroStart = c(0xFFF6F9FF), heroMid = c(0xFFE9F2FE), heroEnd = c(0xFFC8DDFB), heroBd = c(0xFFFFFFFF),
-        ctl = c(0xFFE7EEF9), ctl2 = c(0xFFE7EEF9), ln = c(0xFFDDE6F5), off = c(0xFFC5D0E2),
-        tx = c(0xFF141923), mu = c(0xFF5E6A7E),
-        ac = c(0xFF2684FF), acTx = c(0xFFFFFFFF), sel = c(0xFFDCEBFF), selTx = c(0xFF0F62DC),
-        ok = c(0xFF25D158), okTx = c(0xFF128A38), okBg = c(0xFFDDF7E5),
-        warn = c(0xFFFF9500), warnTx = c(0xFFB26200), warnBg = c(0xFFFFF0D6),
-        bad = c(0xFFFF3B30), badBg = c(0xFFFFE5E4), badTx = c(0xFFFFFFFF),
-        scrim = c(0x66141D30), veil = c(0x33141D30), pop = c(0xFFF8FBFF), press = c(0x1F141923),
+        bg = c(0xFFECEEF2), bgTop = c(0xFFF3F4F7), bgMid = c(0xFFEAECF0), bgEnd = c(0xFFE2E4EA),
+        rail = c(0xECF7F8FA), railLn = c(0x1E000000),
+        card = c(0xF5FFFFFF), cardSub = c(0xFFF3F4F7), cardBd = c(0x1D000000), chev = c(0xFFA1A1A6),
+        heroStart = c(0xF7FFFFFF), heroMid = c(0xF2F7F8FA), heroEnd = c(0xEEEDEFF3), heroBd = c(0x22000000),
+        ctl = c(0xFFE6E8EC), ctl2 = c(0xFFE8EAEF), ln = c(0x18000000), off = c(0xFFC7C7CC),
+        tx = c(0xFF1C1C1E), mu = c(0xFF636366),
+        ac = c(0xFF1C1D22), acTx = c(0xFFFFFFFF), sel = c(0x181C1D22), selTx = c(0xFF1C1D22),
+        ok = c(0xFF28CD41), okTx = c(0xFF1B8A38), okBg = c(0x1F28CD41),
+        warn = c(0xFFFF9500), warnTx = c(0xFFC26A00), warnBg = c(0x24FF9500),
+        bad = c(0xFFFF3B30), badBg = c(0x1CFF3B30), badTx = c(0xFFFFFFFF),
+        scrim = c(0x66000000), veil = c(0x33000000), pop = c(0xFAFFFFFF), press = c(0x1A000000),
     )
 
-    /** 黑夜模式：深海午夜通透风（#090E19 → #12213D + 深蓝灰卡片 + 发光 LED 车头） */
+    /**
+     * 黑夜模式：真实 iOS 18 CarPlay 曜石石墨暗黑 + 苹果霜白主按钮（告别蓝色按钮）
+     * 卡片采用苹果原生深炭灰 #1C1D22 玻璃质感，主按钮/选中胶囊采用高对比霜白 #F5F5F7 + 深黑字，
+     * 聚焦框采用半透明白霜玻璃，开关与在线状态采用 CarPlay 原生苹果绿 #30D158。
+     */
     val night = Palette(
         isNight = true,
-        bg = c(0xFF0A101D), bgTop = c(0xFF090E19), bgMid = c(0xFF0E172B), bgEnd = c(0xFF12213D),
-        rail = c(0xFF0D1424), railLn = c(0xFF1D2B45),
-        card = c(0xFF151F33), cardSub = c(0xFF1B2740), cardBd = c(0xFF253654), chev = c(0xFF64789C),
-        heroStart = c(0xFF152137), heroMid = c(0xFF192B4C), heroEnd = c(0xFF1E3B70), heroBd = c(0xFF2F4D82),
-        ctl = c(0xFF1E2C47), ctl2 = c(0xFF233352), ln = c(0xFF253654), off = c(0xFF3B4C6B),
-        tx = c(0xFFF2F6FF), mu = c(0xFF8EA1C2),
-        ac = c(0xFF1C82FF), acTx = c(0xFFFFFFFF), sel = c(0xFF193561), selTx = c(0xFF78B9FF),
-        ok = c(0xFF30D158), okTx = c(0xFF3AD964), okBg = c(0xFF113622),
-        warn = c(0xFFFF9F0A), warnTx = c(0xFFFFB84D), warnBg = c(0xFF36260E),
-        bad = c(0xFFFF453A), badBg = c(0xFF3D181B), badTx = c(0xFFFFFFFF),
-        scrim = c(0xB3040810), veil = c(0x61040810), pop = c(0xFF141E32), press = c(0x29FFFFFF),
+        bg = c(0xFF08080C), bgTop = c(0xFF07070B), bgMid = c(0xFF0E0E14), bgEnd = c(0xFF14131B),
+        rail = c(0xEB111216), railLn = c(0x20FFFFFF),
+        card = c(0xEB1C1D22), cardSub = c(0xFF25262C), cardBd = c(0x22FFFFFF), chev = c(0xFF6E6E73),
+        heroStart = c(0xEC1B1C22), heroMid = c(0xEA181920), heroEnd = c(0xEA15161C), heroBd = c(0x26FFFFFF),
+        ctl = c(0xFF2C2D34), ctl2 = c(0xFF33343C), ln = c(0x1EFFFFFF), off = c(0xFF48484A),
+        tx = c(0xFFF5F5F7), mu = c(0xFF98989F),
+        ac = c(0xFFF5F5F7), acTx = c(0xFF111216), sel = c(0x26FFFFFF), selTx = c(0xFFF5F5F7),
+        ok = c(0xFF30D158), okTx = c(0xFF32D74B), okBg = c(0x2930D158),
+        warn = c(0xFFFF9F0A), warnTx = c(0xFFFFB340), warnBg = c(0x29FF9F0A),
+        bad = c(0xFFFF453A), badBg = c(0x29FF453A), badTx = c(0xFFFFFFFF),
+        scrim = c(0xB8000000), veil = c(0x66000000), pop = c(0xF51E1F25), press = c(0x26FFFFFF),
     )
 
     /** 当前这一套。换了以后要重建界面。 */
-    var c = day
+    var c = night
 }

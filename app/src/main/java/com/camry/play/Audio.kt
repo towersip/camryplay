@@ -229,7 +229,9 @@ object Audio {
             }
             // 系统要等缓冲填满才开始出声：先把「满」定在 start 那么多，出声以后再放开到整个容量
             track.setBufferSizeInFrames(start)
-            playout = Playout(rate, cushion, realtime = talk)
+            val minFrames = (min + frameBytes - 1) / frameBytes
+            val dropCap = (maxOf(start, minFrames) + cushion * 2).toLong()
+            playout = Playout(rate, cushion, realtime = talk, dropCapFrames = dropCap)
             silence = ByteArray(minOf(cushion, rate / 50) * frameBytes)
             speed = rate
             try {
@@ -265,7 +267,7 @@ object Audio {
                 wide = true
                 track.setBufferSizeInFrames(track.bufferCapacityInFrames)
             }
-            if (talk && playout.shouldDrop(head)) {
+            if (talk && wide && playout.shouldDrop(head)) {
                 if (playout.trimmed <= 5 || playout.trimmed % 50 == 0) {
                     Logs.v { "无线语音缓冲积压，丢弃过期帧保持低延迟（累计 ${playout.trimmed} 次）" }
                 }
@@ -459,11 +461,22 @@ class Mic(private val air: AirPlay, private val id: Int, private val format: Int
     override fun run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         synchronized(this) {
-            val end = SystemClock.uptimeMillis() + 250
-            while (!(heard && granted) && !quit) {
-                val left = end - SystemClock.uptimeMillis()
-                if (left <= 0) break
-                (this as Object).wait(left)
+            // 必须覆盖 Route.SETTLE (300ms) 的音源切换与麦克风令牌授予时间；一旦拿到令牌，拨出/Siri 无下行声音时最多再等 150ms 即开录
+            val grantEnd = SystemClock.uptimeMillis() + 550L
+            var heardEnd = 0L
+            while (!quit) {
+                val now = SystemClock.uptimeMillis()
+                if (granted) {
+                    if (heard) break
+                    if (heardEnd == 0L) heardEnd = now + 150L
+                    val left = heardEnd - now
+                    if (left <= 0L) break
+                    (this as Object).wait(left)
+                } else {
+                    val left = grantEnd - now
+                    if (left <= 0L) break
+                    (this as Object).wait(left)
+                }
             }
             if (!granted && !quit) Logs.warn("车机还没把麦克风给我们，先录着")
         }

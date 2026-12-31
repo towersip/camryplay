@@ -21,12 +21,15 @@ fun debugPage(a: MainActivity): Page {
         a.debugTab = it
         a.show(a.page)
     }
+    val rightBar = a.row(10)
+    rightBar.add(tabs)
+    rightBar.add(a.btn("日志", R.drawable.ic_log) { a.show(MainActivity.LOG_PAGE) }, WRAP, 48)
     val body = when (a.debugTab) {
         1 -> hudTab(a)
         2 -> musicTab(a)
         else -> statusTab(a)
     }
-    return Page(body, tabs)
+    return Page(body, rightBar)
 }
 
 private fun clockNow(): String = StringBuilder(12).also { com.camry.play.Logs.clock(it, System.currentTimeMillis()) }.substring(0, 8)
@@ -35,32 +38,38 @@ private fun clockNow(): String = StringBuilder(12).also { com.camry.play.Logs.cl
 
 private fun statusTab(a: MainActivity): View {
     val c = Theme.c
+    val sw = maxOf(1, a.dp(1))
     val body = a.col()
     val dots = arrayOfNulls<View>(Probes.all.size)
     val values = arrayOfNulls<TextView>(Probes.all.size)
-    val cols = a.row(64, Gravity.TOP)
+    val cols = a.row(48, Gravity.TOP).apply {
+        background = box(c.card, a.dp(20).toFloat(), sw, c.cardBd)
+        setPadding(a.dp(24), a.dp(6), a.dp(24), a.dp(6))
+        elevateCard(1.5f)
+    }
     val half = (Probes.all.size + 1) / 2
     for (k in 0..1) {
         val col = a.col()
         val from = k * half
         for (i in from until minOf(from + half, Probes.all.size)) {
             if (i > from) col.line()
-            val r = a.row(14)
-            dots[i] = r.add(View(a), 12, 12)
-            r.add(a.label(Probes.all[i].name, 24))
-            values[i] = r.add(a.label("", 22, c.mu), 0, WRAP, 1f)
+            val r = a.row(12)
+            dots[i] = r.add(View(a), 11, 11)
+            r.add(a.label(Probes.all[i].name, 21, c.tx, 500))
+            values[i] = r.add(a.label("", 19, c.mu), 0, WRAP, 1f)
             values[i]!!.gravity = Gravity.END
-            col.add(r, MATCH, 68)
+            col.add(r, MATCH, 56)
         }
         cols.add(col, 0, WRAP, 1f)
     }
     body.add(cols, MATCH, WRAP)
-    body.space()
     // 紧挨在「打开 adb」按钮上面：一个是现在开，一个是每次上电开
-    body.setting("开机 adb", "上电 15 秒后 USB 口连电脑，不能接 U 盘；需开机自启", a.toggle(Prefs.BOOT_ADB), h = 72)
-    body.add(View(a), 1, 14)
+    val adbCard = a.col().cardSurface()
+    adbCard.setting("开机 adb", "上电 15 秒后 USB 口连电脑，不能接 U 盘；需开机自启", a.toggle(Prefs.BOOT_ADB), true, h = 66)
+    body.add(adbCard, MATCH, WRAP, mt = 14)
+    body.space()
     val foot = a.row()
-    val summary = foot.add(a.label("", 22, c.mu, 500), 0, WRAP, 1f)
+    val summary = foot.add(a.label("", 20, c.mu, 500), 0, WRAP, 1f)
 
     fun show(time: String?) {
         var ok = 0
@@ -203,7 +212,7 @@ private fun hudTab(a: MainActivity): View {
         for (i in cells.indices) {
             val cell = cells[i] as LinearLayout
             val on = i == turn
-            cell.background = a.pressable(if (on) c.sel else c.ctl)
+            cell.background = if (on) a.pressable(c.sel, 14) else a.pressable(c.card, 14, 1, c.cardBd)
             (cell.getChildAt(0) as ImageView).setColorFilter(if (on) c.selTx else c.tx)
             val t = cell.getChildAt(1) as TextView
             t.setTextColor(if (on) c.selTx else c.tx)
@@ -349,7 +358,7 @@ private fun musicTab(a: MainActivity): View {
         for (i in cells.indices) {
             val cell = cells[i] as LinearLayout
             val on = i == Car.key
-            cell.background = box(if (on) c.sel else c.ctl, a.dp(10).toFloat())
+            cell.background = if (on) box(c.sel, a.dp(12).toFloat()) else box(c.card, a.dp(12).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
             (cell.getChildAt(0) as ImageView).setColorFilter(if (on) c.selTx else c.mu)
             val t = cell.getChildAt(1) as TextView
             t.setTextColor(if (on) c.selTx else c.mu)

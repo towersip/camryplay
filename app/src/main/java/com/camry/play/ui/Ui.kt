@@ -31,8 +31,18 @@ import com.camry.play.R
 const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 
-/** dp 转像素。0、WRAP、MATCH 原样返回。 */
-fun Context.dp(v: Int): Int = if (v <= 0) v else (v * resources.displayMetrics.density + 0.5f).toInt()
+/**
+ * 按 1280×720 车机设计基准自适应缩放系数：
+ * 凯美瑞车机（1280×720 @ 160dpi）为精确 1.0；在模拟器（如 1280×720 @ 200dpi 或 1600×900 @ 240dpi）上
+ * 也自动保持 1:1 构图，不会因系统高 DPI 导致文字截断或底栏被挤出屏幕。
+ */
+fun Context.uiScale(): Float {
+    val dm = resources.displayMetrics
+    return if (dm.widthPixels > dm.heightPixels && dm.widthPixels > 0) dm.widthPixels / 1280f else dm.density
+}
+
+/** dp 转像素（按 1280 设计基准缩放）。0、WRAP、MATCH 原样返回。 */
+fun Context.dp(v: Int): Int = if (v <= 0) v else (v * uiScale() + 0.5f).toInt()
 
 fun box(color: Int, radius: Float = 0f, strokeW: Int = 0, stroke: Int = 0): GradientDrawable =
     GradientDrawable().apply {
@@ -41,10 +51,21 @@ fun box(color: Int, radius: Float = 0f, strokeW: Int = 0, stroke: Int = 0): Grad
         if (strokeW > 0) setStroke(strokeW, stroke)
     }
 
-/** 可按的底：圆角纯色（或描边），按下有水波。 */
+/** dp 转像素（支持小数，用于 1.5dp 精细描边与字号）。 */
+fun Context.dpf(v: Float): Float = v * uiScale()
+
+/** 通透圆角卡片（白天模式带极轻原生投影，黑夜模式用玻璃高光细边分层，零模糊开销）。 */
+fun View.elevateCard(dpElev: Float = 2f) {
+    outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+    clipToOutline = false
+    elevation = if (Theme.c.isNight) 0f else context.dpf(dpElev)
+}
+
+/** 可按的底：圆角纯色（或 1dp 玻璃高光描边），按下有水波。 */
 fun Context.pressable(color: Int, radius: Int = 14, strokeW: Int = 0, stroke: Int = 0): Drawable {
     val r = dp(radius).toFloat()
-    return RippleDrawable(ColorStateList.valueOf(Theme.c.press), box(color, r, dp(strokeW), stroke), box(Color.WHITE, r))
+    val sw = if (strokeW == 1) maxOf(1, dp(1)) else dp(strokeW)
+    return RippleDrawable(ColorStateList.valueOf(Theme.c.press), box(color, r, sw, stroke), box(Color.WHITE, r))
 }
 
 private val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -54,7 +75,7 @@ fun weight(w: Int): Typeface = if (w >= 600) Typeface.DEFAULT_BOLD else if (w >=
 fun Context.label(text: CharSequence?, size: Int, color: Int = Theme.c.tx, weight: Int = 400): TextView =
     TextView(this).apply {
         this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, size.toFloat())
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, dpf(size.toFloat()))
         setTextColor(color)
         typeface = weight(weight)
         includeFontPadding = false
@@ -83,10 +104,49 @@ fun Context.row(gap: Int = 0, gravity: Int = Gravity.CENTER_VERTICAL): LinearLay
 fun Context.col(gap: Int = 0, gravity: Int = Gravity.NO_GRAVITY): LinearLayout = linear(LinearLayout.VERTICAL, gap, gravity)
 
 /** 给设置页容器套上通透圆角卡片底（不增加上下内边距，保持行高与滚动契约一致）。 */
-fun LinearLayout.cardSurface(): LinearLayout = apply {
+fun LinearLayout.cardSurface(borderColor: Int = Theme.c.cardBd): LinearLayout = apply {
     val c = Theme.c
-    background = box(c.card, context.dp(22).toFloat(), maxOf(1, context.dp(1)), c.cardBd)
+    val sw = maxOf(1, context.dp(1))
+    background = box(c.card, context.dp(20).toFloat(), sw, borderColor)
     setPadding(context.dp(24), 0, context.dp(24), 0)
+    elevateCard(1.5f)
+}
+
+/** 带浅色标题栏的 iOS 分组玻璃卡片。 */
+fun Context.sectionCard(
+    title: String,
+    badge: View? = null,
+    borderColor: Int = Theme.c.cardBd,
+    fill: LinearLayout.() -> Unit,
+): LinearLayout {
+    val c = Theme.c
+    val sw = maxOf(1, dp(1))
+    val outer = col()
+    outer.background = box(c.card, dp(20).toFloat(), sw, borderColor)
+    outer.outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+    outer.clipToOutline = true
+    outer.elevation = if (c.isNight) 0f else dpf(1.5f)
+    if (title.isNotEmpty()) {
+        val ri = (dp(20) - sw).coerceAtLeast(0).toFloat()
+        val hdr = row(12)
+        hdr.background = GradientDrawable().apply {
+            setColor(c.cardSub)
+            cornerRadii = floatArrayOf(ri, ri, ri, ri, 0f, 0f, 0f, 0f)
+        }
+        hdr.setPadding(dp(24), dp(11), dp(24), dp(11))
+        hdr.add(label(title, 15, c.mu, 600), 0, WRAP, 1f)
+        if (badge != null) hdr.add(badge)
+        outer.addView(
+            hdr,
+            LinearLayout.LayoutParams(MATCH, WRAP).apply { setMargins(sw, sw, sw, 0) },
+        )
+        outer.line()
+    }
+    val inner = col()
+    inner.setPadding(dp(24), 0, dp(24), 0)
+    inner.fill()
+    outer.add(inner, MATCH, WRAP)
+    return outer
 }
 
 fun <T : View> LinearLayout.add(
@@ -152,7 +212,7 @@ class Btn(ctx: Context) : LinearLayout(ctx) {
         setPadding(pad, 0, pad, 0)
         text.text = label
         text.setTextColor(fg)
-        text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (kind == PRI || kind == OFF) 22f else 20f)
+        text.setTextSize(TypedValue.COMPLEX_UNIT_PX, context.dpf(if (kind == PRI || kind == OFF) 22f else 20f))
         text.typeface = weight(if (kind == CTL || kind == CTL2) 500 else 600)
         icon.visibility = if (iconRes == 0) GONE else VISIBLE
         if (iconRes != 0) {
@@ -187,7 +247,7 @@ class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit)
             invalidate()
         }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val d = ctx.resources.displayMetrics.density
+    private val d = ctx.uiScale()
 
     init {
         setOnClickListener {
@@ -196,15 +256,15 @@ class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit)
         }
     }
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((76 * d).toInt(), (42 * d).toInt())
+    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((70 * d).toInt(), (38 * d).toInt())
 
     override fun onDraw(c: Canvas) {
         val h = height.toFloat()
         paint.color = if (on) Theme.c.ok else Theme.c.off
         c.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2, h / 2, paint)
         paint.color = Color.WHITE
-        val r = 16.5f * d
-        c.drawCircle(if (on) width - 4.5f * d - r else 4.5f * d + r, h / 2, r, paint)
+        val r = 15f * d
+        c.drawCircle(if (on) width - 4f * d - r else 4f * d + r, h / 2, r, paint)
     }
 }
 
@@ -223,11 +283,11 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
         dividerDrawable = GradientDrawable().apply { setSize(ctx.dp(4), 0) }
         showDividers = SHOW_DIVIDER_MIDDLE
         for (i in labels.indices) {
-            val t = ctx.label(labels[i], 20)
+            val t = ctx.label(labels[i], 18)
             t.gravity = Gravity.CENTER
             if (itemW == 0) {
-                t.minWidth = ctx.dp(92)
-                t.setPadding(ctx.dp(18), 0, ctx.dp(18), 0)
+                t.minWidth = ctx.dp(76)
+                t.setPadding(ctx.dp(16), 0, ctx.dp(16), 0)
             }
             t.setOnClickListener {
                 if (this.sel != i) {
@@ -235,7 +295,7 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
                     onSel(i)
                 }
             }
-            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(48)))
+            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(40)))
         }
         paint()
     }
@@ -286,16 +346,16 @@ class Stepper(
     private fun show() {
         val n = value.toString()
         val s = SpannableString("$n $unit")
-        s.setSpan(AbsoluteSizeSpan(19, true), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        s.setSpan(AbsoluteSizeSpan(context.dp(19), false), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         s.setSpan(ForegroundColorSpan(Theme.c.mu), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         text.text = s
     }
 }
 
 /** 设置项左边的名字和说明：名字是短名词，说明是下面的灰色小字。 */
-fun Context.caption(title: String, sub: String): LinearLayout = col(2).apply {
-    add(label(title, 24, weight = 500))
-    add(label(sub, 18, Theme.c.mu))
+fun Context.caption(title: String, sub: String): LinearLayout = col(3).apply {
+    add(label(title, 21, weight = 500))
+    add(label(sub, 15, Theme.c.mu))
 }
 
 /** 一行设置：左边名字和说明，右边控件。[first] 为假时上面带分隔线。右边是开关时点整行都能切换。 */

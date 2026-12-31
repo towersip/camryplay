@@ -57,10 +57,14 @@ object Car : HudFeed.Out {
         null
     }.orEmpty()
 
-    /** 正在播放的曲目；没有时歌名是空的。只在主线程读写。 */
+    /** 正在播放的曲目、播放状态与进度（毫秒）；没有时歌名是空的。只在主线程读写。 */
     var title = ""
     var artist = ""
     var album = ""
+    var playing = false
+    var elapsedMs = 0L
+    var durationMs = 0L
+    var onTrack: Runnable? = null
 
     /** 调试页能发的几种转向，和它们对应的手机动作编号。 */
     val TURNS = arrayOf("左转", "右转", "直行", "掉头", "环岛", "到达")

@@ -236,6 +236,14 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         send(key)
     }
 
+    /** 界面触屏媒体按钮（0 上一首、1 下一首、2 播放暂停）：不受「方向盘切歌」与「双击暂停」设置拦截。 */
+    fun uiMediaKey(key: Int) {
+        val code = if (key == 0) Info.KEY_PREVIOUS else if (key == 1) Info.KEY_NEXT else Info.KEY_PLAY_PAUSE
+        val sent = air?.mediaKey(code) == true
+        val name = if (key == 0) "上一首" else if (key == 1) "下一首" else "播放暂停"
+        Logs.core("界面点了$name，" + if (sent) "已发给手机" else "没在投屏，没发")
+    }
+
     /** 从蓝牙音乐回来、蓝牙断开了：叫手机在投屏里接着放。发的是「播放」，已经在放也不会变成暂停。用户又换走了音源就算了。 */
     fun playOn() {
         if (Route.ours && air?.mediaKey(Info.KEY_PLAY) == true) Logs.core("从蓝牙音乐回到投屏，叫手机接着放")
@@ -291,7 +299,7 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
                 Logs.core("方向盘电话键按下，通话音频活跃，已发给手机挂断")
                 return true
             }
-            air?.requestUi("mobilephone:")
+            if (air?.requestUi("mobilephone:") != true) return false
             showCarPlayScreen()
             Logs.core("方向盘电话键按下，无电话，已唤出 CarPlay 拨号页并切回投屏")
             return true
@@ -358,6 +366,13 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             sentTitle = ""
             sentArtist = ""
             sentAlbum = ""
+            Car.title = ""
+            Car.artist = ""
+            Car.album = ""
+            Car.playing = false
+            Car.elapsedMs = 0L
+            Car.durationMs = 0L
+            Car.onTrack?.run()
             lyrics.join()
             astray = false
             // 曲目可能比这一步先到：改好以后再发一遍，仪表才会重画
@@ -424,6 +439,13 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             sentTitle = ""
             sentArtist = ""
             sentAlbum = ""
+            Car.title = ""
+            Car.artist = ""
+            Car.album = ""
+            Car.playing = false
+            Car.elapsedMs = 0L
+            Car.durationMs = 0L
+            Car.onTrack?.run()
             // 先把名字和图标改回去再清，仪表才会用原来的重画。这中间又连上、已经有新曲目的话就不清了
             Meter.cast(false) { if (sentTitle.isNotEmpty()) trackAgain() else if (wrote) Car.sendTrack("", "", "", null) }
             if (Session.state == Session.CONNECTING) {
@@ -489,6 +511,10 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             Car.title = title
             Car.artist = artist
             Car.album = album
+            Car.playing = playing
+            Car.elapsedMs = elapsed.coerceAtLeast(0L)
+            Car.durationMs = duration.coerceAtLeast(0L)
+            Car.onTrack?.run()
             val sings = lyrics.track(title, artist, album, duration, playing, SystemClock.uptimeMillis(), elapsed)
             if (lyrics.lost != astray) {
                 astray = lyrics.lost

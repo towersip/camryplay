@@ -93,7 +93,12 @@ object Updater {
     }
 
     fun check(context: Context, silent: Boolean = false) {
-        if (stage == UpdateStage.CHECKING || stage == UpdateStage.DOWNLOADING || stage == UpdateStage.VERIFYING) return
+        if (stage == UpdateStage.CHECKING ||
+            stage == UpdateStage.DOWNLOADING ||
+            stage == UpdateStage.VERIFYING ||
+            stage == UpdateStage.INSTALLING
+        ) return
+        if (silent && stage == UpdateStage.READY) return
         val app = context.applicationContext
         val gen = generation.incrementAndGet()
         if (!silent) {
@@ -149,6 +154,7 @@ object Updater {
             }
             main.post {
                 if (gen != generation.get()) return@post
+                if (stage == UpdateStage.INSTALLING || (silent && stage == UpdateStage.READY)) return@post
                 outcome.fold(
                     onSuccess = { res ->
                         when (res) {
@@ -302,27 +308,35 @@ object Updater {
 
     /** 接管通过「手机热点传包升级」上传并完成校验的本地 APK。 */
     fun acceptLocalApk(dir: File, apk: VerifiedApk) {
-        generation.incrementAndGet()
-        discardFile()
-        UpdateDownloadCache.retain(dir)
-        downloadDir = dir
-        verified = apk
-        release = UpdateRelease(
-            version = apk.versionName.ifEmpty { "本地包" },
-            versionCode = apk.versionCode.toLong(),
-            apkName = apk.file.name,
-            apkUrl = "",
-            sha256 = apk.sha256,
-            size = apk.file.length(),
-            sourceLabel = "手机热点上传",
-        )
-        stage = UpdateStage.READY
-        progress = 100
-        message = "已接收手机上传包：${apk.versionName.ifEmpty { apk.file.name }}（签名一致）"
-        notifyChanged()
+        val apply = {
+            if (stage != UpdateStage.INSTALLING) {
+                generation.incrementAndGet()
+                discardFile()
+                UpdateDownloadCache.retain(dir)
+                downloadDir = dir
+                verified = apk
+                release = UpdateRelease(
+                    version = apk.versionName.ifEmpty { "本地包" },
+                    versionCode = apk.versionCode.toLong(),
+                    apkName = apk.file.name,
+                    apkUrl = "",
+                    sha256 = apk.sha256,
+                    size = apk.file.length(),
+                    sourceLabel = "手机热点上传",
+                )
+                stage = UpdateStage.READY
+                progress = 100
+                message = "已接收手机上传包：${apk.versionName.ifEmpty { apk.file.name }}（签名一致）"
+                notifyChanged()
+            } else {
+                UpdateDownloadCache.release(dir, delete = true)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else main.post(apply)
     }
 
     fun switchChannel(context: Context, channel: UpdateChannel) {
+        if (stage == UpdateStage.INSTALLING) return
         if (UpdateStore.channel(context) == channel) return
         cancelFlag.set(true)
         generation.incrementAndGet()
@@ -336,6 +350,7 @@ object Updater {
     }
 
     fun setCustomSource(context: Context, source: String) {
+        if (stage == UpdateStage.INSTALLING) return
         cancelFlag.set(true)
         generation.incrementAndGet()
         discardFile()
