@@ -183,6 +183,26 @@ jobs:
           printf '%s  %s\n' "$SHA256" "$APK_NAME" > "$OUT/SHA256SUMS.txt"
 
           NOTES="$CUSTOM_NOTES"
+          if [ -z "$NOTES" ] && [ -f CHANGELOG.md ]; then
+            NOTES="$(awk -v prefix="## ${VERSION}" '
+              { sub(/\r$/, "") }
+              !capture && index($0, prefix) == 1 {
+                rest = substr($0, length(prefix) + 1)
+                if (rest == "" || rest ~ /^[[:space:]·]/) { capture = 1; next }
+              }
+              capture && /^## / { exit }
+              capture {
+                if (seen || $0 != "") {
+                  seen = 1
+                  lines[++n] = $0
+                }
+              }
+              END {
+                while (n > 0 && lines[n] == "") n--
+                for (i = 1; i <= n; i++) print lines[i]
+              }
+            ' CHANGELOG.md)"
+          fi
           if [ -z "$NOTES" ]; then
             PREV_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
             if [ -n "$PREV_TAG" ]; then
@@ -246,6 +266,19 @@ jobs:
 
           {
             printf '### 更新说明\n\n%s\n\n' "$NOTES"
+            if ! printf '%s' "$NOTES" | grep -q '### 开源项目与致谢'; then
+              printf '### 开源项目与致谢\n\n'
+              printf '本项目基于开源/源码公开项目二次开发，车机端保持零第三方运行时依赖（仅打包 Kotlin 标准库，加解密与音频编解码动态加载车机系统自带库）：\n\n'
+              printf '%s\n' \
+                '- **[CamryPlay（上游原项目）](https://github.com/camryplay/camryplay)** — 核心 CarPlay 有线/无线协议栈与八代凯美瑞先锋车机适配基础（PolyForm Noncommercial License 1.0.0）' \
+                '- **[DiPlay for Camry](https://github.com/ppxpp/DiPlay-for-Camry)** — 在线升级（OTA）架构、清单规范与热点/局域网传包升级参考' \
+                '- **[DiPlay](https://github.com/shihabal3amri/DiPlay)** — DiPlay 上游项目' \
+                '- **[Kotlin Standard Library](https://github.com/JetBrains/kotlin)**（Apache-2.0）— 打包进 APK 的语言标准库' \
+                '- **[libopus](https://github.com/xiph/opus)**（BSD-3-Clause）— 动态加载车机系统自带 /system/lib/libopus.so 进行语音编解码' \
+                '- **[OpenSSL](https://github.com/openssl/openssl) / [BoringSSL](https://boringssl.googlesource.com/boringssl/)** — 动态加载车机系统自带 libcrypto.so 进行加解密运算' \
+                '- **[Gradle](https://github.com/gradle/gradle)** / **[JUnit 4](https://github.com/junit-team/junit4)** / **[Robolectric](https://github.com/robolectric/robolectric)** — 构建与离线 UI/单元测试工具（不打入安装包）'
+              printf '\n'
+            fi
             printf -- '---\n'
             printf -- '- versionName: `%s`\n' "$VERSION"
             printf -- '- versionCode: %s\n' "$VCODE"

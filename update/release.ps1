@@ -107,6 +107,31 @@ $ghDownloadBase = "https://github.com/$Repo/releases/download/$Tag"
 $primaryBase = if ($MirrorBaseUrl) { "$($MirrorBaseUrl.TrimEnd('/'))/$Tag" } else { $ghDownloadBase }
 $fallbackBase = if ($MirrorBaseUrl) { $ghDownloadBase } else { "" }
 
+if (-not $ReleaseNotes) {
+    $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
+    if (Test-Path $changelogPath) {
+        $lines = [System.IO.File]::ReadAllLines($changelogPath, [System.Text.Encoding]::UTF8)
+        $prefix = "## $version"
+        $capture = $false
+        $captured = New-Object System.Collections.Generic.List[string]
+        foreach ($line in $lines) {
+            if (-not $capture -and $line.StartsWith($prefix)) {
+                $rest = $line.Substring($prefix.Length)
+                if ($rest -eq "" -or $rest -match '^[\s·]') {
+                    $capture = $true
+                    continue
+                }
+            } elseif ($capture -and $line.StartsWith("## ")) {
+                break
+            } elseif ($capture) {
+                $captured.Add($line)
+            }
+        }
+        $extracted = ($captured -join "`n").Trim()
+        if ($extracted) { $ReleaseNotes = $extracted }
+    }
+}
+
 & (Join-Path $PSScriptRoot "make-manifest.ps1") `
     -ApkPath $signedApk `
     -Version $version `
@@ -119,11 +144,30 @@ $fallbackBase = if ($MirrorBaseUrl) { $ghDownloadBase } else { "" }
 
 $sha256 = (Get-FileHash $signedApk -Algorithm SHA256).Hash.ToLowerInvariant()
 $notesPath = Join-Path $OutDir "notes.md"
+$effectiveNotes = if ($ReleaseNotes) { $ReleaseNotes } else { "CamryPlay $version 自编译版本（支持车机在线升级）" }
+$creditsBlock = ""
+if ($effectiveNotes -notmatch '### 开源项目与致谢') {
+    $creditsBlock = @"
+
+### 开源项目与致谢
+
+本项目基于开源/源码公开项目二次开发，车机端保持零第三方运行时依赖（仅打包 Kotlin 标准库，加解密与音频编解码动态加载车机系统自带库）：
+
+- **[CamryPlay（上游原项目）](https://github.com/camryplay/camryplay)** — 核心 CarPlay 有线/无线协议栈与八代凯美瑞先锋车机适配基础（PolyForm Noncommercial License 1.0.0）
+- **[DiPlay for Camry](https://github.com/ppxpp/DiPlay-for-Camry)** — 在线升级（OTA）架构、清单规范与热点/局域网传包升级参考
+- **[DiPlay](https://github.com/shihabal3amri/DiPlay)** — DiPlay 上游项目
+- **[Kotlin Standard Library](https://github.com/JetBrains/kotlin)**（Apache-2.0）— 打包进 APK 的语言标准库
+- **[libopus](https://github.com/xiph/opus)**（BSD-3-Clause）— 动态加载车机系统自带 /system/lib/libopus.so 进行语音编解码
+- **[OpenSSL](https://github.com/openssl/openssl) / [BoringSSL](https://boringssl.googlesource.com/boringssl/)** — 动态加载车机系统自带 libcrypto.so 进行加解密运算
+- **[Gradle](https://github.com/gradle/gradle)** / **[JUnit 4](https://github.com/junit-team/junit4)** / **[Robolectric](https://github.com/robolectric/robolectric)** — 构建与离线 UI/单元测试工具（不打入安装包）
+
+"@
+}
 $notesBody = @"
 ### 更新说明
 
-$(if ($ReleaseNotes) { $ReleaseNotes } else { "CamryPlay $version 自编译版本（支持车机在线升级）" })
-
+$effectiveNotes
+$creditsBlock
 ---
 - versionName: ``$version``
 - versionCode: $versionCode
