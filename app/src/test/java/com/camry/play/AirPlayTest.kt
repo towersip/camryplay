@@ -183,6 +183,58 @@ class AirPlayTest {
     }
 
     @Test
+    fun hidPairNeverSplitsOrInterruptsRealTouches() {
+        val box = com.camry.play.carplay.Outbox(3)
+        val down = byteArrayOf(1)
+        val up = byteArrayOf(0)
+        val report = ByteArray(12)
+        box.touch(ByteArray(12).apply { this[7] = 1 })
+        assertFalse(box.commandPair(down, up, tap = true))
+        box.touch(ByteArray(12))
+        assertFalse(box.commandPair(down, up, tap = true)) // 只剩一格
+        repeat(2) { assertTrue(box.take(report) === com.camry.play.carplay.Outbox.TOUCH) }
+        assertTrue(box.command(down))
+        assertTrue(box.take(report) === down)
+        assertTrue(box.commandPair(down, up, tap = true)) // 环形队列跨尾部
+        assertTrue(box.take(report) === down)
+        assertTrue(box.take(report) === up)
+        box.close()
+        assertFalse(box.commandPair(down, up, tap = false))
+    }
+
+    @Test
+    fun fullOutboxKeepsFingerReleaseAheadOfSimulatedTap() {
+        val box = com.camry.play.carplay.Outbox(3)
+        val finger = TouchReport()
+        val received = ByteArray(12)
+        val down = byteArrayOf(1)
+        val up = byteArrayOf(0)
+        finger.set(0, true, 123, 456)
+        box.touch(finger.bytes)
+        assertTrue(box.commandPair(down, up, tap = false)) // 媒体键填满队列
+        finger.releaseAll()
+        box.touch(finger.bytes)
+        finger.sent()
+        assertFalse(box.command(down))
+        assertTrue(box.take(received) === com.camry.play.carplay.Outbox.TOUCH)
+        assertEquals(1, received[1].toInt())
+        finger.set(1, true, 234, 567)
+        box.touch(finger.bytes) // 刚腾出预留格，新手势不能盖掉已经排队的抬手
+        finger.releaseAll()
+        box.touch(finger.bytes)
+        assertTrue(box.take(received) === down)
+        assertTrue(box.take(received) === up)
+
+        assertTrue(box.commandPair(down, up, tap = true))
+        assertTrue("模拟点按前必须先发出真人抬手", box.take(received) === com.camry.play.carplay.Outbox.TOUCH)
+        assertEquals(0, received[1].toInt())
+        assertEquals(123, received[2].toInt())
+        assertTrue(box.take(received) === down)
+        assertTrue(box.take(received) === up)
+        box.close()
+    }
+
+    @Test
     fun outboxKeepsOrderAndNeverBlocks() {
         val box = com.camry.play.carplay.Outbox(4)
         val got = ByteArray(12)
@@ -324,7 +376,9 @@ class AirPlayTest {
             events.add("audio open $id $type $audioType ${Integer.toHexString(format)} $input $frames")
             return audioType != "alert"
         }
+        @Volatile var sampleTimeOverride: Long = -1L
         override fun onAudio(id: Int, buf: ByteArray, off: Int, len: Int) { events.add("audio $id " + buf.copyOfRange(off, off + len).joinToString("") { "%02x".format(it) }) }
+        override fun onAudioSampleTime(id: Int, nowNs: Long): Long = sampleTimeOverride
         override fun onAudioClose(id: Int) { events.add("audio close $id") }
         override fun onSessionEnd(reason: String) { events.add("end $reason") }
         fun next(): String = events.poll(5, TimeUnit.SECONDS) ?: "（5 秒内什么都没有）"
@@ -451,8 +505,10 @@ class AirPlayTest {
             // 有线走的 PCM：音乐只报车机输出的采样率，播报不报低的
             assertEquals(mapOf("type" to 100L, "audioType" to "media", "audioOutputFormats" to 0x8000L), formats[4])
             assertEquals(mapOf("type" to 101L, "audioType" to "default", "audioOutputFormats" to 0x70008800L), formats[7])
-            assertEquals(9, (info["audioLatencies"] as List<*>).size)
+            assertEquals(11, (info["audioLatencies"] as List<*>).size)
             assertEquals(mapOf("type" to 100L, "inputLatencyMicros" to 0L, "outputLatencyMicros" to 0L), (info["audioLatencies"] as List<*>)[0])
+            val wirelessLatency = (info["audioLatencies"] as List<*>).map { it as Map<*, *> }.first { it["type"] == 102L && it["audioType"] == "media" }
+            assertEquals(401_000L, wirelessLatency["outputLatencyMicros"])
             val display = (info["displays"] as List<*>)[0] as Map<*, *>
             assertEquals(1280L, display["widthPixels"]); assertEquals(720L, display["heightPixels"])
             assertEquals(200L, display["widthPhysical"]); assertEquals(113L, display["heightPhysical"]); assertEquals(30L, display["maxFPS"])
@@ -698,12 +754,16 @@ class AirPlayTest {
             assertFalse(air.micSend(0, ByteArray(4), 0, 4, 1))        // 这一路不要麦克风
             assertFalse(air.micSend(5, ByteArray(4), 0, 4, 1))        // 没有这一路
 
-            // 播放进度：收到过包的那一路带位置，没收到过的只有类型和时钟
+            // 播放进度：收到过包的那一路带位置，没收到过的只有类型和时钟；上层提供真实播放位置时优先采用
             val fb = (Plist.decode(c.ask("POST /feedback RTSP/1.0\r\nCSeq: 72").second) as Map<*, *>)["streams"] as List<*>
             val music = fb[0] as Map<*, *>
             assertEquals(102L, music["type"]); assertEquals(48000L, music["sampleRate"]); assertEquals(900L, music["streamConnectionID"])
             assertTrue((music["sampleTime"] as Long) in 48000L..(48000L + 48000 * 5))
             assertEquals(mapOf("type" to 100L, "sampleRate" to 16000L), fb[1])
+            car.sampleTimeOverride = 48_123L
+            val fbReal = (Plist.decode(c.ask("POST /feedback RTSP/1.0\r\nCSeq: 720").second) as Map<*, *>)["streams"] as List<*>
+            assertEquals(48_123L, (fbReal[0] as Map<*, *>)["sampleTime"])
+            car.sampleTimeOverride = -1L
 
             // 同一种再建一次是替换；点名拆 100 只关 100
             c.ask("SETUP rtsp://x RTSP/1.0\r\nCSeq: 73", plist(mapOf("streams" to listOf(mapOf("type" to 102, "audioType" to "media", "audioFormat" to 0x800000, "streamConnectionID" to 901L)))))

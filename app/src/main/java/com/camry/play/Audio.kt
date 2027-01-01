@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -14,6 +15,7 @@ import android.os.SystemClock
 import com.camry.play.carplay.Aac
 import com.camry.play.carplay.AirPlay
 import com.camry.play.carplay.Arrivals
+import com.camry.play.carplay.AudioClock
 import com.camry.play.carplay.Info
 import com.camry.play.carplay.Opus
 import com.camry.play.carplay.PcmJoin
@@ -35,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray
 object Audio {
     /** 写不进去时最多等这么久（毫秒）。车机的输出口不收声音时不能一直等：等着的线程退不出来，这一路就再也关不掉。 */
     private const val STALL = 200
+    private const val AAC_FRAME_SAMPLES = Aac.FRAME_BYTES / 4
 
     private val outs = AtomicReferenceArray<Out?>(8)
     private var manager: AudioManager? = null
@@ -78,6 +81,12 @@ object Audio {
     fun data(id: Int, buf: ByteArray, off: Int, len: Int) {
         if (id !in 0 until outs.length()) return
         outs.get(id)?.write(buf, off, len)
+    }
+
+    /** 查询指定音频槽位当前实际播到的 RTP 采样位置（供 AirPlay /feedback 回报）；无效槽位返回 -1L。 */
+    fun sampleTime(id: Int, nowNs: Long): Long {
+        if (id !in 0 until outs.length()) return -1L
+        return outs.get(id)?.sampleTime(nowNs) ?: -1L
     }
 
     fun close(id: Int) {
@@ -197,11 +206,29 @@ object Audio {
 
         private val name = "$type $audioType"
         private val openedAt = SystemClock.uptimeMillis()
-        private val arrivals = Arrivals(Info.rate(format))
+        private val clockRate: Int = Info.rate(format)
+        private val arrivals = Arrivals(clockRate)
         private var gapAt = 0L          // 上一次断声的时刻，补到了多少还没记的时候才有
         private var gapWritten = 0L
-        private val rate = if (codec == Info.OPUS) 48000 else Info.rate(format)     // Opus 不管时钟是多少，一律解成 48000
+        private val rate: Int = if (codec == Info.OPUS) 48000 else clockRate        // Opus 不管时钟是多少，一律解成 48000
+        private val wiredMusic = music && codec == Info.PCM
         private val join = if (music && codec != Info.OPUS) PcmJoin(rate, Info.channels(format)) else null
+        // 仅音乐流启用真实出声时钟（供 iPhone 对齐歌词与音画）；导航播报、提示音、Siri、通话走原厂开环进度，
+        // 绝不因短提示音未满起播缓冲或 AudioTimestamp 抖动而拖慢导航语音与路口点位。
+        private val audioClock = if (music) AudioClock(
+            clockRate,
+            rate,
+            Info.HAL_MEDIA_LATENCY_US / 1000,
+        ) else null
+        private val audioTs = if (music) AudioTimestamp() else null
+        private var tsCounter = 0
+        private var lastRawHead = 0L
+        private var headWrap = 0L
+        private var lastHead = 0L
+        private var headAtNs = 0L
+        private var aacPendingFrames = 0
+        private var aacLastRtp = 0L
+        private var pendingRestart = false
 
         private val track: AudioTrack
         private val playout: Playout
@@ -231,17 +258,22 @@ object Audio {
             val mask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
             if (min <= 0) throw IllegalStateException("系统不支持 $rate Hz")
-            // 垫底：音乐 300ms，提示音/导航播报 150ms，通话 30ms、Siri 40ms（无线通话严控缓冲，避免抖动后延迟堆积）
+            // 垫底与起播预缓冲与 Info.audioLatencies 保持一致：有线 PCM 音乐低延迟，无线 AAC 留足抖动余量
             val cushionMs = when {
-                call -> 30
-                talk -> 40
-                music -> 300
-                else -> 150
+                call -> Info.CALL_CUSHION_MS
+                talk -> Info.SIRI_CUSHION_MS
+                wiredMusic -> Info.MUSIC_WIRED_CUSHION_MS
+                music -> Info.MUSIC_WIRELESS_CUSHION_MS
+                else -> Info.GUIDE_CUSHION_MS
             }
             val cushion = rate * cushionMs / 1000
-            // 音乐攒够 500 毫秒才出声：手机开始发音乐半秒左右会自己停一下（多数约 0.35 秒），之后也不补，
-            // 只垫 300 毫秒就会放完、断一下。也记到过 0.6 秒多的，那种可能还会断：再多攒，延迟就太大了。多攒的那截没用掉的话，靠微调速率慢慢退回垫底
-            val start = if (music) rate * 500 / 1000 else cushion
+            // 无线音乐攒够 450 毫秒才出声：手机开始发音乐半秒左右会停约 0.35 秒且不补，留 100ms 余量不断声；
+            // 有线音乐走 USB PCM 无无线抖动，仅攒 180ms 显著降低滞后。多攒的通过微调速率退回垫底
+            val start = when {
+                wiredMusic -> rate * Info.MUSIC_WIRED_START_MS / 1000
+                music -> rate * Info.MUSIC_WIRELESS_START_MS / 1000
+                else -> cushion
+            }
             frameBytes = channels * 2
             // 缓冲的容量：通话收紧上限（最多 3 倍垫底 ≈ 90ms），其余保留充足余量
             track = AudioTrack(
@@ -293,6 +325,35 @@ object Audio {
 
         private var prioSet = false
 
+        fun sampleTime(nowNs: Long): Long = if (released) -1L else (audioClock?.sampleTime(nowNs) ?: -1L)
+
+        private fun readHead(): Long {
+            val raw = track.playbackHeadPosition.toLong() and 0xffffffffL
+            if (raw < lastRawHead && lastRawHead - raw > 0x8000_0000L) {
+                headWrap += 0x1_0000_0000L
+            }
+            lastRawHead = raw
+            return headWrap + raw
+        }
+
+        private fun sampleHalLatency(head: Long, nowNs: Long) {
+            val clock = audioClock ?: return
+            val ts = audioTs ?: return
+            if (!wide || ++tsCounter < 12) return
+            tsCounter = 0
+            val ok = try {
+                track.getTimestamp(ts)
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (!ok || ts.framePosition <= 0L) return
+            val ageNs = nowNs - ts.nanoTime
+            if (ageNs !in 0L..500_000_000L) return
+            val deltaFrames = ((head and 0xffffffffL) - (ts.framePosition and 0xffffffffL)).toInt().toLong()
+            val halFrames = deltaFrames - ageNs * speed / 1_000_000_000L
+            clock.updateHalLatency(halFrames)
+        }
+
         /** 写一包之前：该补静音就补，该微调速率就调。返回 true 表示实时语音积压过深、当前包应跳过输出以追回低延迟。 */
         private fun pace(now: Long): Boolean {
             if (!prioSet) {
@@ -300,11 +361,14 @@ object Audio {
                 Process.setThreadPriority(if (talk) Process.THREAD_PRIORITY_URGENT_AUDIO else Process.THREAD_PRIORITY_AUDIO)
             }
             if (gapAt != 0L && now - gapAt >= 1000) caughtUp(now)
-            val head = track.playbackHeadPosition.toLong() and 0xffffffffL
+            val head = readHead()
+            lastHead = head
+            if (music) headAtNs = System.nanoTime()
             if (!wide && head > 0) {
                 wide = true
                 track.setBufferSizeInFrames(track.bufferCapacityInFrames)
             }
+            if (music) sampleHalLatency(head, headAtNs)
             if (talk && wide && playout.shouldDrop(head)) {
                 if (playout.trimmed <= 5 || playout.trimmed % 50 == 0) {
                     Logs.v { "无线语音缓冲积压，丢弃过期帧保持低延迟（累计 ${playout.trimmed} 次）" }
@@ -355,12 +419,16 @@ object Audio {
                 if (codec == Info.PCM && len % frameBytes != 0) return
                 val now = SystemClock.uptimeMillis()
                 arrivals.packet(buf, off - 12, now)
+                if (audioClock != null && arrivals.phone < 0) pendingRestart = true
                 if (arrivals.lost > 0 || arrivals.phone < 0 || arrivals.paused) join?.gap()
                 mic?.heard()
                 val drop = pace(now)
+                val writtenBefore = playout.written
+                var decodedFrames = 0
                 when (codec) {
                     Info.PCM -> {
                         if (!drop) {
+                            decodedFrames = len / frameBytes
                             // 手机发的是高位在前，系统要低位在前：原地对调
                             var i = off
                             val end = off + len
@@ -377,9 +445,31 @@ object Audio {
                         // 即使跳过写入也要先喂给解码器，保持 Opus 内部预测状态连续
                         val p = pcm!!
                         val n = if (opus != 0L) Opus.decode(opus, buf, off, len, p) else 0
-                        if (!drop && n > 0) feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
+                        if (!drop && n > 0) {
+                            decodedFrames = n
+                            feed.push(n, 1) { track.write(p, it, n - it, AudioTrack.WRITE_NON_BLOCKING) }
+                        }
                     }
-                    else -> decodeAac(buf, off, len)
+                    else -> decodedFrames = decodeAac(buf, off, len)
+                }
+                val writtenNow = playout.written
+                val wroteFrames = (writtenNow - writtenBefore).toInt()
+                val clock = audioClock
+                if (clock != null && wroteFrames > 0 && decodedFrames > 0) {
+                    // 等解码器或音轨腾出空间时播放头仍在走。慢路径重读，正常包复用 pace 采样的时刻。
+                    if (System.nanoTime() - headAtNs >= 5_000_000L) {
+                        lastHead = readHead()
+                        headAtNs = System.nanoTime()
+                    }
+                    val isAac = codec == Info.AAC
+                    val restarted = !isAac && pendingRestart
+                    if (restarted) pendingRestart = false
+                    clock.onWritten(
+                        if (isAac) aacLastRtp else arrivals.rtpTime,
+                        if (isAac) AAC_FRAME_SAMPLES else decodedFrames,
+                        wroteFrames, aacPendingFrames, writtenNow, lastHead, speed, headAtNs,
+                        restarted = restarted, decodedFrames = decodedFrames,
+                    )
                 }
                 arrivals.done(SystemClock.uptimeMillis())
             }
@@ -417,17 +507,34 @@ object Audio {
             }
         }
 
-        private fun decodeAac(buf: ByteArray, off: Int, len: Int) {
+        /** 系统解码器可能只吐出旧包却没收下新包。进度以最后成功入队的时间戳为准。 */
+        private fun queuedAac() {
+            aacLastRtp = arrivals.rtpTime
+            aacPendingFrames += AAC_FRAME_SAMPLES
+            val restarted = pendingRestart
+            pendingRestart = false
+            audioClock?.onPriming(aacLastRtp, restarted = restarted)
+        }
+
+        /** 返回此次实际解出的 PCM 帧数，含本包入队之前取出的积压帧。 */
+        private fun decodeAac(buf: ByteArray, off: Int, len: Int): Int {
             if (own != 0L) {
                 val p = aacPcm!!
                 val n = Aac.decode(own, buf, off, len, p)
-                if (n > 0) writePcm(p, 0, n)
-                if (n < 0) join?.gap()
-                if (n != -2) return
+                if (n >= 0) {
+                    queuedAac()
+                    val decoded = n / frameBytes
+                    aacPendingFrames = (aacPendingFrames - decoded).coerceIn(0, AAC_FRAME_SAMPLES * 4)
+                    if (n > 0) writePcm(p, 0, n)
+                    return decoded
+                }
+                join?.gap()
+                if (n != -2) return 0
                 // 解出来的不是说好的采样率、声道数：这个库不用了，这一路改走系统的解码器
                 Logs.warn("自带的 AAC 解码库解出来的格式不对，改用系统的解码器")
                 Aac.decoderFree(own)
                 own = 0
+                aacPendingFrames = 0
                 aac = try {
                     systemAac()
                 } catch (e: Exception) {
@@ -435,12 +542,13 @@ object Audio {
                     null
                 }
             }
-            val c = aac ?: return
+            val c = aac ?: return 0
+            var decodedFrames = 0
             try {
                 var i = c.dequeueInputBuffer(0)
                 if (i < 0) {
                     // 切换应用后音频可能成批到达。先释放积压的输出，再等输入槽。
-                    drainAac(c, 0)
+                    decodedFrames += drainAac(c, 0)
                     i = c.dequeueInputBuffer(10000)
                 }
                 if (i >= 0) {
@@ -449,26 +557,31 @@ object Audio {
                         b.clear()
                         b.put(buf, off, len)
                         c.queueInputBuffer(i, 0, len, 0, 0)
+                        queuedAac()
                     } else {
                         c.queueInputBuffer(i, 0, 0, 0, 0)
                         join?.gap()
                     }
                 } else join?.gap()
-                drainAac(c, 5000)
+                decodedFrames += drainAac(c, 5000)
             } catch (e: IllegalStateException) {
                 join?.gap()
             }
+            aacPendingFrames = (aacPendingFrames - decodedFrames).coerceIn(0, AAC_FRAME_SAMPLES * 8)
+            return decodedFrames
         }
 
-        private fun drainAac(c: MediaCodec, waitUs: Long) {
+        private fun drainAac(c: MediaCodec, waitUs: Long): Int {
             var wait = waitUs
+            var totalFrames = 0
             while (true) {
                 val o = c.dequeueOutputBuffer(info, wait)
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || o == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
-                if (o < 0) return
+                if (o < 0) return totalFrames
                 try {
                     val out = c.getOutputBuffer(o)
                     if (out != null && info.size > 0 && info.size % frameBytes == 0) {
+                        totalFrames += info.size / frameBytes
                         out.limit(info.offset + info.size)
                         out.position(info.offset)
                         // 系统缓冲可能只读，复用与本地解码器相同的 PCM 缓冲。

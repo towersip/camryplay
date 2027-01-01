@@ -12,6 +12,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
@@ -19,9 +21,26 @@ import android.widget.TextView
 import com.camry.play.Car
 import com.camry.play.Prefs
 import com.camry.play.Session
+import java.lang.ref.WeakReference
 import java.util.Calendar
+import java.util.WeakHashMap
+import java.util.concurrent.Executors
 import kotlin.math.cos
 import kotlin.math.sin
+
+/** 离线位图后台渲染调度器：把流光壁纸和英雄车头大位图移出冷启动首帧主线程。 */
+internal object ArtCache {
+    /** 仅在调试截图（Demo）或测试需要首帧同步画满时置 true。 */
+    var syncRender = false
+    val main = Handler(Looper.getMainLooper())
+
+    val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "art-render").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+}
 
 /** 渐变圆角底。 */
 fun gradientBox(
@@ -41,9 +60,7 @@ fun gradientBox(
  * 白天：珍珠钛银底 + 极浅云霜/香槟柔和流光，高级克制不艳俗。
  */
 class CarPlayWallpaperView(ctx: Context) : View(ctx) {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val path = Path()
     private val dst = Rect()
 
     override fun onDraw(cv: Canvas) {
@@ -55,106 +72,149 @@ class CarPlayWallpaperView(ctx: Context) : View(ctx) {
         // 把每帧 6 次全屏 Shader + 贝塞尔重绘压缩为 1 次单纹理贴图
         val bw = maxOf(1, w / 2)
         val bh = maxOf(1, h / 2)
-        var bmp = cachedBmp
-        if (bmp == null || bmp.isRecycled || cachedW != bw || cachedH != bh || cachedNight != night) {
-            bmp = try {
-                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also {
-                    renderWallpaper(Canvas(it), bw.toFloat(), bh.toFloat(), night)
-                }
-            } catch (_: OutOfMemoryError) {
-                null
-            }
-            if (bmp != null) {
-                // 不主动 recycle 旧位图，交由 GC 回收，避免 API 25 RenderThread 仍在提交旧帧时触发异常
-                cachedBmp = bmp
-                cachedW = bw
-                cachedH = bh
-                cachedNight = night
-            }
-        }
-        if (bmp != null) {
+        val snap = cached
+        if (snap != null && !snap.bmp.isRecycled && snap.w == bw && snap.h == bh && snap.night == night) {
             dst.set(0, 0, w, h)
-            cv.drawBitmap(bmp, null, dst, bmpPaint)
-        } else {
-            renderWallpaper(cv, w.toFloat(), h.toFloat(), night)
+            cv.drawBitmap(snap.bmp, null, dst, bmpPaint)
+            return
         }
+        if (ArtCache.syncRender || !isAttachedToWindow) {
+            pending = null
+            val bmp = buildWallpaper(bw, bh, night)
+            if (bmp != null) {
+                cached = Snap(bmp, bw, bh, night)
+                dst.set(0, 0, w, h)
+                cv.drawBitmap(bmp, null, dst, bmpPaint)
+            } else {
+                renderWallpaper(cv, w.toFloat(), h.toFloat(), night)
+            }
+            return
+        }
+        // 冷启动首帧零 CPU 软绘开销：先用单色底秒出首帧，后台线程画完 640×360 流光壁纸后无缝刷新
+        cv.drawColor(if (night) 0xFF0A0A10.toInt() else 0xFFECEEF2.toInt())
+        requestRender(bw, bh, night, this)
     }
 
-    private fun renderWallpaper(cv: Canvas, w: Float, h: Float, night: Boolean) {
-        // 1) 底层基底渐变（iOS 26/27 CarPlay 钛金石墨暗夜 / 暖珍珠钛银白昼，零荧光蓝）
-        p.shader = LinearGradient(
-            0f, 0f, w, h,
-            if (night) intArrayOf(0xFF07070A.toInt(), 0xFF0E0D14.toInt(), 0xFF130F17.toInt())
-            else intArrayOf(0xFFF4F4F6.toInt(), 0xFFECEEF2.toInt(), 0xFFE5E6EC.toInt()),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(0f, 0f, w, h, p)
-
-        // 2) 柔和环境径向光晕（Liquid Glass 暮光紫韵 / 暖香槟钛金景深）
-        p.shader = RadialGradient(
-            w * 0.24f, h * 0.18f, w * 0.52f,
-            if (night) 0x366D5BD0 else 0x26D6C7E8,
-            0x00000000,
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(0f, 0f, w, h, p)
-
-        p.shader = RadialGradient(
-            w * 0.84f, h * 0.82f, w * 0.56f,
-            if (night) 0x34A855F7 else 0x22E8C8D8,
-            0x00000000,
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(0f, 0f, w, h, p)
-
-        p.shader = RadialGradient(
-            w * 0.72f, h * 0.20f, w * 0.42f,
-            if (night) 0x26F59E0B else 0x24F3D5B5,
-            0x00000000,
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(0f, 0f, w, h, p)
-
-        // 3) 经典 Apple CarPlay 丝绸流光波带 #1（主对角钛银暮光波浪）
-        path.reset()
-        path.moveTo(-w * 0.05f, h * 0.72f)
-        path.cubicTo(w * 0.22f, h * 0.36f, w * 0.54f, h * 0.88f, w * 1.05f, h * 0.22f)
-        path.lineTo(w * 1.05f, h * 0.68f)
-        path.cubicTo(w * 0.62f, h * 1.08f, w * 0.28f, h * 0.62f, -w * 0.05f, h * 0.98f)
-        path.close()
-        p.shader = LinearGradient(
-            0f, h * 0.3f, w, h * 0.7f,
-            if (night) intArrayOf(0x28525266, 0x387C5CFA, 0x2EC06C84)
-            else intArrayOf(0x38FFFFFF, 0x28D4CCE4, 0x24E5D2C4),
-            floatArrayOf(0f, 0.52f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawPath(path, p)
-
-        // 4) 丝绸流光波带 #2（柔和交叉香槟银光带）
-        path.reset()
-        path.moveTo(w * 0.12f, -h * 0.05f)
-        path.cubicTo(w * 0.44f, h * 0.42f, w * 0.72f, h * 0.08f, w * 1.05f, h * 0.56f)
-        path.lineTo(w * 1.05f, h * 0.34f)
-        path.cubicTo(w * 0.70f, -h * 0.06f, w * 0.46f, h * 0.26f, w * 0.28f, -h * 0.05f)
-        path.close()
-        p.shader = LinearGradient(
-            w * 0.15f, 0f, w, h * 0.55f,
-            if (night) intArrayOf(0x22E5E7EB, 0x2C9CA3AF, 0x22A855F7)
-            else intArrayOf(0x52FFFFFF, 0x22D6D3D1, 0x22E9D5FF),
-            floatArrayOf(0f, 0.5f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawPath(path, p)
-        p.shader = null
+    private class Snap(val bmp: Bitmap, val w: Int, val h: Int, val night: Boolean)
+    private class Request(val w: Int, val h: Int, val night: Boolean) {
+        val targets = WeakHashMap<View, Unit>()
     }
 
     companion object {
-        private var cachedBmp: Bitmap? = null
-        private var cachedW = 0
-        private var cachedH = 0
-        private var cachedNight = false
+        // 只在主线程登记和发布。预热没有目标，首次绘制命中在途任务时也要登记重绘。
+        private var cached: Snap? = null
+        private var pending: Request? = null
+
+        /** MainActivity.onCreate 时并行预热壁纸位图，尽量让首帧 onDraw 直接命中缓存。 */
+        fun prewarm(night: Boolean, screenW: Int, screenH: Int) {
+            if (ArtCache.syncRender || screenW <= 0 || screenH <= 0) return
+            val bw = maxOf(1, screenW / 2)
+            val bh = maxOf(1, screenH / 2)
+            val cur = cached
+            if (cur != null && !cur.bmp.isRecycled && cur.w == bw && cur.h == bh && cur.night == night) return
+            requestRender(bw, bh, night, null)
+        }
+
+        private fun requestRender(bw: Int, bh: Int, night: Boolean, target: View?) {
+            val current = pending
+            if (current != null && current.w == bw && current.h == bh && current.night == night) {
+                if (target != null) current.targets[target] = Unit
+                return
+            }
+            val request = Request(bw, bh, night)
+            if (target != null) request.targets[target] = Unit
+            pending = request
+            ArtCache.executor.execute {
+                val bmp = buildWallpaper(bw, bh, night)
+                ArtCache.main.post {
+                    if (pending !== request) return@post
+                    pending = null
+                    if (bmp == null) return@post  // 分配失败时保留底色，避免反复重绘、重试分配
+                    cached = Snap(bmp, bw, bh, night)
+                    for (view in request.targets.keys) if (view.isAttachedToWindow) view.invalidate()
+                }
+            }
+        }
+
+        private fun buildWallpaper(bw: Int, bh: Int, night: Boolean): Bitmap? = try {
+            Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also {
+                renderWallpaper(Canvas(it), bw.toFloat(), bh.toFloat(), night)
+            }
+        } catch (_: OutOfMemoryError) {
+            null
+        }
+
+        private fun renderWallpaper(cv: Canvas, w: Float, h: Float, night: Boolean) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            val path = Path()
+            // 1) 底层基底渐变（iOS 26/27 CarPlay 钛金石墨暗夜 / 暖珍珠钛银白昼，零荧光蓝）
+            p.shader = LinearGradient(
+                0f, 0f, w, h,
+                if (night) intArrayOf(0xFF07070A.toInt(), 0xFF0E0D14.toInt(), 0xFF130F17.toInt())
+                else intArrayOf(0xFFF4F4F6.toInt(), 0xFFECEEF2.toInt(), 0xFFE5E6EC.toInt()),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(0f, 0f, w, h, p)
+
+            // 2) 柔和环境径向光晕（Liquid Glass 暮光紫韵 / 暖香槟钛金景深）
+            p.shader = RadialGradient(
+                w * 0.24f, h * 0.18f, w * 0.52f,
+                if (night) 0x366D5BD0 else 0x26D6C7E8,
+                0x00000000,
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(0f, 0f, w, h, p)
+
+            p.shader = RadialGradient(
+                w * 0.84f, h * 0.82f, w * 0.56f,
+                if (night) 0x34A855F7 else 0x22E8C8D8,
+                0x00000000,
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(0f, 0f, w, h, p)
+
+            p.shader = RadialGradient(
+                w * 0.72f, h * 0.20f, w * 0.42f,
+                if (night) 0x26F59E0B else 0x24F3D5B5,
+                0x00000000,
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(0f, 0f, w, h, p)
+
+            // 3) 经典 Apple CarPlay 丝绸流光波带 #1（主对角钛银暮光波浪）
+            path.reset()
+            path.moveTo(-w * 0.05f, h * 0.72f)
+            path.cubicTo(w * 0.22f, h * 0.36f, w * 0.54f, h * 0.88f, w * 1.05f, h * 0.22f)
+            path.lineTo(w * 1.05f, h * 0.68f)
+            path.cubicTo(w * 0.62f, h * 1.08f, w * 0.28f, h * 0.62f, -w * 0.05f, h * 0.98f)
+            path.close()
+            p.shader = LinearGradient(
+                0f, h * 0.3f, w, h * 0.7f,
+                if (night) intArrayOf(0x28525266, 0x387C5CFA, 0x2EC06C84)
+                else intArrayOf(0x38FFFFFF, 0x28D4CCE4, 0x24E5D2C4),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawPath(path, p)
+
+            // 4) 丝绸流光波带 #2（柔和交叉香槟银光带）
+            path.reset()
+            path.moveTo(w * 0.12f, -h * 0.05f)
+            path.cubicTo(w * 0.44f, h * 0.42f, w * 0.72f, h * 0.08f, w * 1.05f, h * 0.56f)
+            path.lineTo(w * 1.05f, h * 0.34f)
+            path.cubicTo(w * 0.70f, -h * 0.06f, w * 0.46f, h * 0.26f, w * 0.28f, -h * 0.05f)
+            path.close()
+            p.shader = LinearGradient(
+                w * 0.15f, 0f, w, h * 0.55f,
+                if (night) intArrayOf(0x22E5E7EB, 0x2C9CA3AF, 0x22A855F7)
+                else intArrayOf(0x52FFFFFF, 0x22D6D3D1, 0x22E9D5FF),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawPath(path, p)
+            p.shader = null
+        }
     }
 }
 
@@ -163,20 +223,16 @@ class CarPlayWallpaperView(ctx: Context) : View(ctx) {
  * 还原真实 iOS CarPlay 左侧地图主视图质感（精绘矢量街道网 + 苹果蓝导航路线 + 右侧凯美瑞光影车头）。
  */
 class HeroCarView(ctx: Context) : View(ctx) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val path = Path()
-    private val rect = RectF()
+    private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fallbackRect = RectF()
     private var cache: Bitmap? = null
     private var cacheW = 0
     private var cacheH = 0
     private var cacheNight = false
     private var cacheState = Int.MIN_VALUE
     private var cacheScale = 0f
+    private class Request(val w: Int, val h: Int, val night: Boolean, val state: Int, val scale: Float)
+    private var pending: Request? = null
 
     var connState: Int = Session.IDLE
         set(v) {
@@ -187,9 +243,9 @@ class HeroCarView(ctx: Context) : View(ctx) {
         }
 
     override fun onDetachedFromWindow() {
-        cache = null
-        cacheW = 0
-        cacheH = 0
+        // 首页容器会被 MainActivity.cachedHomeBody 复用：保留位图缓存，避免每次切回首页都闪纯色块并重绘整张大图；
+        // 主题/字号变更重建或 Activity 销毁时，旧 View 及其缓存会自然随 GC 回收。
+        pending = null
         super.onDetachedFromWindow()
     }
 
@@ -199,181 +255,234 @@ class HeroCarView(ctx: Context) : View(ctx) {
         if (wi <= 0 || hi <= 0) return
         val night = Theme.c.isNight
         val u = context.uiScale()
-        var bmp = cache
-        if (bmp == null || bmp.isRecycled || cacheW != wi || cacheH != hi || cacheNight != night || cacheState != connState || cacheScale != u) {
-            bmp = try {
-                Bitmap.createBitmap(wi, hi, Bitmap.Config.ARGB_8888).also {
-                    renderHero(Canvas(it), wi.toFloat(), hi.toFloat(), night, u)
-                }
-            } catch (_: OutOfMemoryError) {
-                null
-            }
-            cache = bmp
+        val state = connState
+        val corner = context.dpf(26f)
+        val cur = cache
+        if (cur != null && !cur.isRecycled && cacheW == wi && cacheH == hi && cacheNight == night && cacheState == state && cacheScale == u) {
+            cv.drawBitmap(cur, 0f, 0f, null)
+            return
+        }
+        if (ArtCache.syncRender || !isAttachedToWindow) {
+            pending = null
+            val bmp = buildHero(wi, hi, corner, night, u, state)
             if (bmp != null) {
-                cacheW = wi
-                cacheH = hi
-                cacheNight = night
-                cacheState = connState
-                cacheScale = u
+                storeCache(bmp, wi, hi, night, state, u)
+                cv.drawBitmap(bmp, 0f, 0f, null)
+            } else {
+                renderHero(cv, wi.toFloat(), hi.toFloat(), corner, night, u, state)
+            }
+            return
+        }
+        // 状态切换期间若已有同主题旧位图，先复用它过渡不闪烁；首次冷启动先画轻量圆角底色秒出首帧，后台异步画 1:1 原生清晰度位图
+        if (cur != null && !cur.isRecycled && cacheW == wi && cacheH == hi && cacheNight == night) {
+            cv.drawBitmap(cur, 0f, 0f, null)
+        } else {
+            fallbackPaint.color = if (night) 0xFF161922.toInt() else 0xFFEEF2F7.toInt()
+            fallbackRect.set(0f, 0f, wi.toFloat(), hi.toFloat())
+            cv.drawRoundRect(fallbackRect, corner, corner, fallbackPaint)
+        }
+        val current = pending
+        if (current != null && current.w == wi && current.h == hi && current.night == night &&
+            current.state == state && current.scale == u) return
+        val request = Request(wi, hi, night, state, u)
+        pending = request
+        val ref = WeakReference<HeroCarView>(this)
+        ArtCache.executor.execute {
+            val bmp = buildHero(wi, hi, corner, night, u, state)
+            ArtCache.main.post {
+                val view = ref.get() ?: return@post
+                if (view.pending !== request) return@post
+                view.pending = null
+                if (bmp == null || !view.isAttachedToWindow || view.connState != state ||
+                    view.width != wi || view.height != hi || Theme.c.isNight != night ||
+                    view.context.uiScale() != u) return@post
+                view.storeCache(bmp, wi, hi, night, state, u)
+                view.invalidate()
             }
         }
-        if (bmp != null) cv.drawBitmap(bmp, 0f, 0f, null) else renderHero(cv, wi.toFloat(), hi.toFloat(), night, u)
     }
 
-    private fun renderHero(cv: Canvas, w: Float, h: Float, night: Boolean, u: Float) {
-        val corner = context.dpf(26f)
+    private fun storeCache(bmp: Bitmap, bw: Int, bh: Int, night: Boolean, state: Int, scale: Float) {
+        cacheW = bw
+        cacheH = bh
+        cacheNight = night
+        cacheState = state
+        cacheScale = scale
+        cache = bmp
+    }
 
-        cv.save()
-        rect.set(0f, 0f, w, h)
-        path.reset()
-        path.addRoundRect(rect, corner, corner, Path.Direction.CW)
-        cv.clipPath(path)
-
-        // 1) 真实 CarPlay 地图卡片基底色
-        paint.shader = LinearGradient(
-            0f, 0f, w, h,
-            if (night) intArrayOf(0xFF1A1C24.toInt(), 0xFF161A26.toInt(), 0xFF131620.toInt())
-            else intArrayOf(0xFFF6F7F9.toInt(), 0xFFEDF1F7.toInt(), 0xFFE5EAF2.toInt()),
-            null,
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(rect, paint)
-        paint.shader = null
-
-        // 2) 极简 Apple Maps 风格背景街区与主干道纹理（低对比度不抢前景字）
-        paint.color = if (night) 0xFF1F2430.toInt() else 0xFFE2E8F0.toInt()
-        rect.set(w * 0.06f, h * 0.14f, w * 0.34f, h * 0.38f)
-        cv.drawRoundRect(rect, 16f * u, 16f * u, paint)
-        rect.set(w * 0.56f, h * 0.08f, w * 0.92f, h * 0.36f)
-        cv.drawRoundRect(rect, 18f * u, 18f * u, paint)
-        // 公园浅绿块
-        paint.color = if (night) 0x2230D158 else 0x2634C759
-        rect.set(w * 0.62f, h * 0.44f, w * 0.94f, h * 0.72f)
-        cv.drawRoundRect(rect, 20f * u, 20f * u, paint)
-
-        // 街道线
-        stroke.color = if (night) 0xFF282D3B.toInt() else 0xFFFFFFFF.toInt()
-        stroke.strokeWidth = 10f * u
-        cv.drawLine(0f, h * 0.48f, w, h * 0.40f, stroke)
-        cv.drawLine(w * 0.28f, 0f, w * 0.34f, h, stroke)
-        stroke.strokeWidth = 6f * u
-        cv.drawLine(0f, h * 0.76f, w, h * 0.70f, stroke)
-        cv.drawLine(w * 0.78f, 0f, w * 0.72f, h, stroke)
-
-        // CarPlay 畅通绿导航路线流光（已连接时高亮苹果绿，连接中霜白微光，失败偏红）
-        val routeColor = when (connState) {
-            Session.FAILED -> if (night) 0x66FF453A else 0x55FF3B30
-            Session.CONNECTED -> if (night) 0x8830D158.toInt() else 0x7228CD41
-            Session.CONNECTING -> if (night) 0x66E5E7EB else 0x55636366
-            else -> if (night) 0x338E8E93 else 0x338E8E93
+    companion object {
+        private fun buildHero(bw: Int, bh: Int, corner: Float, night: Boolean, u: Float, state: Int): Bitmap? = try {
+            Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also {
+                renderHero(Canvas(it), bw.toFloat(), bh.toFloat(), corner, night, u, state)
+            }
+        } catch (_: OutOfMemoryError) {
+            null
         }
-        stroke.color = routeColor
-        stroke.strokeWidth = 11f * u
-        path.reset()
-        path.moveTo(w * 0.33f, h)
-        path.lineTo(w * 0.305f, h * 0.456f)
-        path.lineTo(w * 0.755f, h * 0.42f)
-        path.lineTo(w * 0.778f, 0f)
-        cv.drawPath(path, stroke)
 
-        // 路线上的 CarPlay 畅通绿定位标记
-        val px = w * 0.305f
-        val py = h * 0.456f
-        paint.color = if (connState == Session.CONNECTED) Theme.c.ok else Theme.c.mu
-        cv.drawCircle(px, py, 10f * u, paint)
-        stroke.color = Color.WHITE
-        stroke.strokeWidth = 3.5f * u
-        cv.drawCircle(px, py, 10f * u, stroke)
+        private fun renderHero(cv: Canvas, w: Float, h: Float, corner: Float, night: Boolean, u: Float, connState: Int) {
+            val pal = if (night) Theme.night else Theme.day
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val path = Path()
+            val rect = RectF()
 
-        // 3) 底部柔和渐变遮罩，让前景文字与按钮层次极清晰
-        paint.shader = LinearGradient(
-            0f, h * 0.28f, 0f, h,
-            if (night) intArrayOf(0x28161820, 0xD6181A22.toInt(), 0xFA191B22.toInt())
-            else intArrayOf(0x22FFFFFF, 0xDCFFFFFF.toInt(), 0xFAFFFFFF.toInt()),
-            floatArrayOf(0f, 0.56f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawRect(0f, h * 0.28f, w, h, paint)
-
-        // 4) 中右完整构图凯美瑞正面轮廓剪影 + 发光 LED 日行灯（左右后视镜完整无裁切）
-        val s = minOf((h * 0.34f) / 304f, (w * 0.64f) / 480f)
-        val cx = w * 0.60f
-        val carTop = h * 0.14f
-        val carBottom = carTop + 304f * s
-
-        paint.shader = null
-        paint.color = if (night) 0xFF2C3346.toInt() else 0xFFB0BDD2.toInt()
-        rect.set(cx - 216f * s, carTop + 128f * s, cx - 174f * s, carTop + 150f * s)
-        cv.drawRoundRect(rect, 10f * s, 10f * s, paint)
-        rect.set(cx + 174f * s, carTop + 128f * s, cx + 216f * s, carTop + 150f * s)
-        cv.drawRoundRect(rect, 10f * s, 10f * s, paint)
-
-        path.reset()
-        path.moveTo(cx - 234f * s, carBottom)
-        path.lineTo(cx - 230f * s, carTop + 198f * s)
-        path.quadTo(cx - 222f * s, carTop + 160f * s, cx - 178f * s, carTop + 148f * s)
-        path.lineTo(cx - 144f * s, carTop + 86f * s)
-        path.quadTo(cx - 120f * s, carTop + 56f * s, cx, carTop + 54f * s)
-        path.quadTo(cx + 120f * s, carTop + 56f * s, cx + 144f * s, carTop + 86f * s)
-        path.lineTo(cx + 178f * s, carTop + 148f * s)
-        path.quadTo(cx + 222f * s, carTop + 160f * s, cx + 230f * s, carTop + 198f * s)
-        path.lineTo(cx + 234f * s, carBottom)
-        path.close()
-        paint.shader = LinearGradient(
-            cx, carTop + 54f * s, cx, carBottom,
-            if (night) intArrayOf(0xFF3A4358.toInt(), 0xFF252A38.toInt(), 0x00181A22)
-            else intArrayOf(0xFFAAB8CE.toInt(), 0xFFC8D3E3.toInt(), 0x00FFFFFF),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawPath(path, paint)
-
-        // 挡风玻璃
-        path.reset()
-        path.moveTo(cx - 148f * s, carTop + 144f * s)
-        path.lineTo(cx - 118f * s, carTop + 86f * s)
-        path.quadTo(cx, carTop + 72f * s, cx + 118f * s, carTop + 86f * s)
-        path.lineTo(cx + 148f * s, carTop + 144f * s)
-        path.quadTo(cx, carTop + 134f * s, cx - 148f * s, carTop + 144f * s)
-        path.close()
-        paint.shader = LinearGradient(
-            cx - 120f * s, carTop + 66f * s, cx + 120f * s, carTop + 146f * s,
-            if (night) 0xFF0E1018.toInt() else 0xFF8395B0.toInt(),
-            if (night) 0xFF1F2433.toInt() else 0xFFA5B5CC.toInt(),
-            Shader.TileMode.CLAMP,
-        )
-        cv.drawPath(path, paint)
-
-        // LED 日行大灯（纯白水晶光晕）
-        val failed = connState == Session.FAILED
-        val connected = connState == Session.CONNECTED
-        val haloCenter = when {
-            failed -> 0x55FF453A
-            connected -> if (night) 0x78F5F7FA.toInt() else 0xCCFFFFFF.toInt()
-            else -> if (night) 0x38D1D5DB else 0x70FFFFFF
-        }
-        val bladeColor = when {
-            failed -> 0xEBFF453A.toInt()
-            connected -> Color.WHITE
-            else -> if (night) 0xAADDEEFF.toInt() else 0xCCFFFFFF.toInt()
-        }
-        for (side in intArrayOf(-1, 1)) {
-            val lx = cx + side * 158f * s
-            val ly = carTop + 204f * s
-            paint.shader = RadialGradient(lx, ly, 58f * s, haloCenter, 0x00FFFFFF, Shader.TileMode.CLAMP)
-            cv.drawCircle(lx, ly, 58f * s, paint)
-            paint.shader = null
-            paint.color = bladeColor
+            cv.save()
+            rect.set(0f, 0f, w, h)
             path.reset()
-            path.moveTo(cx + side * 116f * s, carTop + 212f * s)
-            path.quadTo(cx + side * 164f * s, carTop + 206f * s, cx + side * 206f * s, carTop + 188f * s)
-            path.lineTo(cx + side * 200f * s, carTop + 206f * s)
-            path.quadTo(cx + side * 156f * s, carTop + 222f * s, cx + side * 118f * s, carTop + 220f * s)
+            path.addRoundRect(rect, corner, corner, Path.Direction.CW)
+            cv.clipPath(path)
+
+            // 1) 真实 CarPlay 地图卡片基底色
+            paint.shader = LinearGradient(
+                0f, 0f, w, h,
+                if (night) intArrayOf(0xFF1A1C24.toInt(), 0xFF161A26.toInt(), 0xFF131620.toInt())
+                else intArrayOf(0xFFF6F7F9.toInt(), 0xFFEDF1F7.toInt(), 0xFFE5EAF2.toInt()),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(rect, paint)
+            paint.shader = null
+
+            // 2) 极简 Apple Maps 风格背景街区与主干道纹理（低对比度不抢前景字）
+            paint.color = if (night) 0xFF1F2430.toInt() else 0xFFE2E8F0.toInt()
+            rect.set(w * 0.06f, h * 0.14f, w * 0.34f, h * 0.38f)
+            cv.drawRoundRect(rect, 16f * u, 16f * u, paint)
+            rect.set(w * 0.56f, h * 0.08f, w * 0.92f, h * 0.36f)
+            cv.drawRoundRect(rect, 18f * u, 18f * u, paint)
+            // 公园浅绿块
+            paint.color = if (night) 0x2230D158 else 0x2634C759
+            rect.set(w * 0.62f, h * 0.44f, w * 0.94f, h * 0.72f)
+            cv.drawRoundRect(rect, 20f * u, 20f * u, paint)
+
+            // 街道线
+            stroke.color = if (night) 0xFF282D3B.toInt() else 0xFFFFFFFF.toInt()
+            stroke.strokeWidth = 10f * u
+            cv.drawLine(0f, h * 0.48f, w, h * 0.40f, stroke)
+            cv.drawLine(w * 0.28f, 0f, w * 0.34f, h, stroke)
+            stroke.strokeWidth = 6f * u
+            cv.drawLine(0f, h * 0.76f, w, h * 0.70f, stroke)
+            cv.drawLine(w * 0.78f, 0f, w * 0.72f, h, stroke)
+
+            // CarPlay 畅通绿导航路线流光（已连接时高亮苹果绿，连接中霜白微光，失败偏红）
+            val routeColor = when (connState) {
+                Session.FAILED -> if (night) 0x66FF453A else 0x55FF3B30
+                Session.CONNECTED -> if (night) 0x8830D158.toInt() else 0x7228CD41
+                Session.CONNECTING -> if (night) 0x66E5E7EB else 0x55636366
+                else -> if (night) 0x338E8E93 else 0x338E8E93
+            }
+            stroke.color = routeColor
+            stroke.strokeWidth = 11f * u
+            path.reset()
+            path.moveTo(w * 0.33f, h)
+            path.lineTo(w * 0.305f, h * 0.456f)
+            path.lineTo(w * 0.755f, h * 0.42f)
+            path.lineTo(w * 0.778f, 0f)
+            cv.drawPath(path, stroke)
+
+            // 路线上的 CarPlay 畅通绿定位标记
+            val px = w * 0.305f
+            val py = h * 0.456f
+            paint.color = if (connState == Session.CONNECTED) pal.ok else pal.mu
+            cv.drawCircle(px, py, 10f * u, paint)
+            stroke.color = Color.WHITE
+            stroke.strokeWidth = 3.5f * u
+            cv.drawCircle(px, py, 10f * u, stroke)
+
+            // 3) 底部柔和渐变遮罩，让前景文字与按钮层次极清晰
+            paint.shader = LinearGradient(
+                0f, h * 0.28f, 0f, h,
+                if (night) intArrayOf(0x28161820, 0xD6181A22.toInt(), 0xFA191B22.toInt())
+                else intArrayOf(0x22FFFFFF, 0xDCFFFFFF.toInt(), 0xFAFFFFFF.toInt()),
+                floatArrayOf(0f, 0.56f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawRect(0f, h * 0.28f, w, h, paint)
+
+            // 4) 中右完整构图凯美瑞正面轮廓剪影 + 发光 LED 日行灯（左右后视镜完整无裁切）
+            val s = minOf((h * 0.34f) / 304f, (w * 0.64f) / 480f)
+            val cx = w * 0.60f
+            val carTop = h * 0.14f
+            val carBottom = carTop + 304f * s
+
+            paint.shader = null
+            paint.color = if (night) 0xFF2C3346.toInt() else 0xFFB0BDD2.toInt()
+            rect.set(cx - 216f * s, carTop + 128f * s, cx - 174f * s, carTop + 150f * s)
+            cv.drawRoundRect(rect, 10f * s, 10f * s, paint)
+            rect.set(cx + 174f * s, carTop + 128f * s, cx + 216f * s, carTop + 150f * s)
+            cv.drawRoundRect(rect, 10f * s, 10f * s, paint)
+
+            path.reset()
+            path.moveTo(cx - 234f * s, carBottom)
+            path.lineTo(cx - 230f * s, carTop + 198f * s)
+            path.quadTo(cx - 222f * s, carTop + 160f * s, cx - 178f * s, carTop + 148f * s)
+            path.lineTo(cx - 144f * s, carTop + 86f * s)
+            path.quadTo(cx - 120f * s, carTop + 56f * s, cx, carTop + 54f * s)
+            path.quadTo(cx + 120f * s, carTop + 56f * s, cx + 144f * s, carTop + 86f * s)
+            path.lineTo(cx + 178f * s, carTop + 148f * s)
+            path.quadTo(cx + 222f * s, carTop + 160f * s, cx + 230f * s, carTop + 198f * s)
+            path.lineTo(cx + 234f * s, carBottom)
             path.close()
+            paint.shader = LinearGradient(
+                cx, carTop + 54f * s, cx, carBottom,
+                if (night) intArrayOf(0xFF3A4358.toInt(), 0xFF252A38.toInt(), 0x00181A22)
+                else intArrayOf(0xFFAAB8CE.toInt(), 0xFFC8D3E3.toInt(), 0x00FFFFFF),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP,
+            )
             cv.drawPath(path, paint)
+
+            // 挡风玻璃
+            path.reset()
+            path.moveTo(cx - 148f * s, carTop + 144f * s)
+            path.lineTo(cx - 118f * s, carTop + 86f * s)
+            path.quadTo(cx, carTop + 72f * s, cx + 118f * s, carTop + 86f * s)
+            path.lineTo(cx + 148f * s, carTop + 144f * s)
+            path.quadTo(cx, carTop + 134f * s, cx - 148f * s, carTop + 144f * s)
+            path.close()
+            paint.shader = LinearGradient(
+                cx - 120f * s, carTop + 66f * s, cx + 120f * s, carTop + 146f * s,
+                if (night) 0xFF0E1018.toInt() else 0xFF8395B0.toInt(),
+                if (night) 0xFF1F2433.toInt() else 0xFFA5B5CC.toInt(),
+                Shader.TileMode.CLAMP,
+            )
+            cv.drawPath(path, paint)
+
+            // LED 日行大灯（纯白水晶光晕）
+            val failed = connState == Session.FAILED
+            val connected = connState == Session.CONNECTED
+            val haloCenter = when {
+                failed -> 0x55FF453A
+                connected -> if (night) 0x78F5F7FA.toInt() else 0xCCFFFFFF.toInt()
+                else -> if (night) 0x38D1D5DB else 0x70FFFFFF
+            }
+            val bladeColor = when {
+                failed -> 0xEBFF453A.toInt()
+                connected -> Color.WHITE
+                else -> if (night) 0xAADDEEFF.toInt() else 0xCCFFFFFF.toInt()
+            }
+            for (side in intArrayOf(-1, 1)) {
+                val lx = cx + side * 158f * s
+                val ly = carTop + 204f * s
+                paint.shader = RadialGradient(lx, ly, 58f * s, haloCenter, 0x00FFFFFF, Shader.TileMode.CLAMP)
+                cv.drawCircle(lx, ly, 58f * s, paint)
+                paint.shader = null
+                paint.color = bladeColor
+                path.reset()
+                path.moveTo(cx + side * 116f * s, carTop + 212f * s)
+                path.quadTo(cx + side * 164f * s, carTop + 206f * s, cx + side * 206f * s, carTop + 188f * s)
+                path.lineTo(cx + side * 200f * s, carTop + 206f * s)
+                path.quadTo(cx + side * 156f * s, carTop + 222f * s, cx + side * 118f * s, carTop + 220f * s)
+                path.close()
+                cv.drawPath(path, paint)
+            }
+            paint.shader = null
+            cv.restore()
         }
-        paint.shader = null
-        cv.restore()
     }
 }
 

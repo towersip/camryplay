@@ -72,7 +72,7 @@ internal object FlowPage : ServiceConnection {
     override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
         manager = binder
         homes()
-        Car.onSource {
+        Car.postPage {
             now = -1
             push()
         }
@@ -82,7 +82,7 @@ internal object FlowPage : ServiceConnection {
         manager = null
     }
 
-    private fun sync() = Car.onSource { push() }
+    private fun sync() = Car.postPage { push() }
 
     /**
      * 上电时原厂会把桌面叫到前面一次。把桌面那条的包名写空，这一次就叫不出来；桌面还在后面待着，[release] 以后按桌面键照旧。
@@ -149,11 +149,11 @@ internal object FlowPage : ServiceConnection {
         }
     }
 
-    private const val HOLD_TRIES = 8
-    private const val HOLD_RETRY_MS = 120L
+    private const val HOLD_TRIES = 18
+    private const val HOLD_RETRY_MS = 50L
 
     /** 打开原厂的蓝牙设置。 */
-    fun bluetooth() = Car.onSource {
+    fun bluetooth() = Car.postPage {
         val problem = try {
             if (go(BLUETOOTH)) null else "没连上页面管理"
         } catch (e: RemoteException) {

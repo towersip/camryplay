@@ -108,7 +108,7 @@ fun connectPage(a: MainActivity): Page {
     val linkPill = a.label("", 16, c.okTx, 600).apply {
         gravity = Gravity.CENTER
         setPadding(a.dp(12), a.dp(4), a.dp(12), a.dp(4))
-        setOnClickListener { a.show(if (BuildConfig.DEBUG_PAGE) MainActivity.DEBUG_PAGE else MainActivity.LOG_PAGE) }
+        setOnClickListener { a.show(if (Prefs.debugPageEnabled) MainActivity.DEBUG_PAGE else MainActivity.LOG_PAGE) }
     }
     twHead.add(linkPill, WRAP, WRAP)
     topWidget.add(twHead, MATCH, WRAP)
@@ -833,7 +833,7 @@ fun basePage(a: MainActivity): Page {
             setting("有线连接", "插上 iPhone 自动走有线；无线投屏时插线只充电", a.toggle(Prefs.WIRED), h = h)
             setting("热点频段", "5 GHz 40 MHz 更流畅抗干扰，重连生效", a.choice(Prefs.BAND, arrayOf("5 GHz", "2.4 GHz")), h = h)
             setting("投屏时断开蓝牙", "避免来电时原厂蓝牙电话页面盖住 CarPlay", a.toggle(Prefs.STAY_CUT), h = h)
-            setting("拦截 MODE 键", "投屏时按方向盘 MODE 键不切走音源", a.toggle(Prefs.BLOCK_MODE), h = h)
+            setting("方向盘 MODE 键", "全屏/分屏会交替点按地图区域和发送主屏键", a.choice(Prefs.BLOCK_MODE, arrayOf("不拦截", "仅拦截", "全屏/分屏")), h = h)
         },
         MATCH,
         WRAP,

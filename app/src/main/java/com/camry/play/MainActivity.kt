@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -52,12 +53,13 @@ import com.camry.play.update.UpdateUploadServer
 import java.util.EnumSet
 
 /**
- * 唯一的 Activity。三层：真实 iOS CarPlay 风格主界面（流光壁纸 + 104dp 左侧图标 Dock + 分屏仪表盘/严格裁切二级页）、投屏画面、弹出面板。
+ * 唯一的 Activity。三层：真实 iOS CarPlay 风格主界面（流光壁纸 + 116dp 左侧图标 Dock + 分屏仪表盘/严格裁切二级页）、投屏画面、弹出面板。
  * 换页、开关面板都只是换 View，不动投屏的 Surface。
  */
 class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var shell: View? = null
+    private var mainCol: LinearLayout? = null
     private var headWrap: LinearLayout? = null
     private var content: FrameLayout? = null
     private var title: TextView? = null
@@ -68,7 +70,6 @@ class MainActivity : Activity() {
     private var gridWrap: FrameLayout? = null
     private val dockItems = arrayOfNulls<FrameLayout>(DOCK_PAGES.size)
     private val dockBars = arrayOfNulls<View>(DOCK_PAGES.size)
-    private val dockLabels = arrayOfNulls<TextView>(DOCK_PAGES.size)
     /** 当前主题/缩放下的首页与默认顶栏按钮缓存：切回首页零重建，外观或字号变化时在 [build] 中统一失效。 */
     private var cachedHomeBody: View? = null
     private var cachedDefaultActions: View? = null
@@ -136,6 +137,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        Startup.markOnce("进入主界面")
         root = FrameLayout(this)
         setContentView(root)
         topBar = topBarHeight()
@@ -143,17 +145,37 @@ class MainActivity : Activity() {
         projection = Projection(this) { openOverlay(::quickSheet) }
         root.addView(projection, FrameLayout.LayoutParams(MATCH, MATCH))
         pickTheme()
+        window.setBackgroundDrawable(box(Theme.c.bg))
         Cast.night(night(Prefs.CAR_LOOK))
         // 连接还在时先把 Surface 交给解码器。退出投屏或断开时再创建首页和设置栏。
         wasOn = Session.state == Session.CONNECTED
         if (wasOn) showProjection() else build()
+        Startup.markOnce("首页视图完成")
+        if (!Startup.isUiReady) {
+            val vto = root.viewTreeObserver
+            vto.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    val cur = root.viewTreeObserver
+                    if (cur.isAlive) cur.removeOnPreDrawListener(this)
+                    root.post {
+                        Video.wake()
+                        Startup.signalUiReady()
+                    }
+                    return true
+                }
+            })
+        }
         Cast.onShow = Runnable { showProjection() }
         Cast.onLeave = Runnable { hideProjection() }
         Session.listen(onSession)
         Prefs.listen(onPref)
         Car.onNight = onNight
         if (BuildConfig.DEBUG) Demo.handle(this, intent)
-        // 把 PackageManager 查询和广播组件同步移出主线程，加快冷启动首帧与 SurfaceView 就绪
+        if (!projection.active) {
+            val dm = resources.displayMetrics
+            CarPlayWallpaperView.prewarm(Theme.c.isNight, dm.widthPixels, dm.heightPixels - root.paddingTop)
+        }
+        // 把 PackageManager 查询和广播组件同步移出主线程且降低优先级，加快冷启动首帧与 SurfaceView 就绪
         val appCtx = applicationContext
         Thread({
             Boot.sync(appCtx)
@@ -176,7 +198,10 @@ class MainActivity : Activity() {
                 }
                 if (changed && page == BASE_PAGE) show(page)
             }
-        }, "main-sync").apply { isDaemon = true }.start()
+        }, "main-sync").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -200,6 +225,7 @@ class MainActivity : Activity() {
     }
 
     private fun duckChanged() {
+        if (isFinishing || isDestroyed) return
         if (page == MEDIA_PAGE) show(page)
         // 仅快捷面板展示播报降音开关：切勿误重建传包上传弹窗（会中断 8990 服务）或更新源输入弹窗
         if (overlayMaker === ::quickSheet) openOverlay(::quickSheet)
@@ -226,6 +252,7 @@ class MainActivity : Activity() {
         Session.unlisten(onSession)
         Prefs.unlisten(onPref)
         Car.onNight = null
+        Car.clearDuck()
         Cast.onShow = null
         Cast.onLeave = null
         super.onDestroy()
@@ -318,64 +345,52 @@ class MainActivity : Activity() {
         val stageFrame = FrameLayout(this)
         stageFrame.put(CarPlayWallpaperView(this), MATCH, MATCH)
 
-        // 1) 左侧 136dp 真实 iOS 26/27 CarPlay 半透明垂直 Dock（时间/连接通道 + 6 枚苹果 Squircle 应用图标 + 底部经典分屏/九宫格键）
+        // 1) 左侧 116dp 真实 iOS CarPlay 纯图标半透明垂直 Dock（时间/连接通道 + 6 枚大号苹果 Squircle 应用图标 + 底部经典分屏/九宫格键）
         val side = col(0, Gravity.CENTER_HORIZONTAL)
         side.setBackgroundColor(c.rail)
-        side.setPadding(dp(6), dp(8), dp(6), dp(8))
-        dockHeader = side.add(DockHeaderView(this), MATCH, WRAP, mb = 6)
+        side.setPadding(dp(8), dp(12), dp(8), dp(20))
+        dockHeader = side.add(DockHeaderView(this), MATCH, WRAP, mb = 8)
 
         for (i in DOCK_PAGES.indices) {
             val targetPage = DOCK_PAGES[i]
             val itemWrap = FrameLayout(this)
-            val inner = col(2, Gravity.CENTER)
-            inner.add(SquircleBadge(this, DOCK_BADGES[i]), 46, 46)
-            val lbl = inner.add(label(DOCK_LABELS[i], 17, c.mu, 500).apply { gravity = Gravity.CENTER })
-            itemWrap.put(inner, MATCH, MATCH, Gravity.CENTER)
+            itemWrap.contentDescription = DOCK_LABELS[i]
+            itemWrap.put(SquircleBadge(this, DOCK_BADGES[i]), 58, 58, Gravity.CENTER)
 
             val indicator = View(this)
-            itemWrap.put(indicator, 4, 34, Gravity.START or Gravity.CENTER_VERTICAL, ml = 2)
+            itemWrap.put(indicator, 4, 36, Gravity.START or Gravity.CENTER_VERTICAL, ml = 4)
 
             itemWrap.setOnClickListener { show(targetPage) }
-            dockItems[i] = side.add(itemWrap, MATCH, 80, mb = if (i < DOCK_PAGES.lastIndex) 2 else 0)
+            dockItems[i] = side.add(itemWrap, MATCH, 0, weight = 1f, mb = if (i < DOCK_PAGES.lastIndex) 4 else 0)
             dockBars[i] = indicator
-            dockLabels[i] = lbl
         }
-        side.space()
 
-        // 左下角经典 iOS CarPlay 分屏 / 九宫格键
+        // 左下角经典 iOS CarPlay 分屏 / 九宫格键（放大按钮并保留底部安全边距）
         val gridIcon = CarPlayGridIcon(this)
         gridLauncher = gridIcon
         val gw = FrameLayout(this)
-        gw.background = pressable(if (Session.state == Session.CONNECTED) c.sel else c.ctl, 16)
-        gw.put(gridIcon, 28, 28, Gravity.CENTER)
+        gw.contentDescription = "分屏与投屏"
+        gw.background = pressable(if (Session.state == Session.CONNECTED) c.sel else c.ctl, 18)
+        gw.put(gridIcon, 32, 32, Gravity.CENTER)
         gw.setOnClickListener {
             if (page != 0) show(0)
             else if (Session.state == Session.CONNECTED) showProjection()
             else Link.retry(this)
         }
         gridWrap = gw
-        side.add(gw, 54, 54, gravity = Gravity.CENTER_HORIZONTAL)
+        side.add(gw, 62, 62, mt = 14, gravity = Gravity.CENTER_HORIZONTAL)
 
         val railDivider = View(this).apply { setBackgroundColor(c.railLn) }
 
-        // 2) 右侧主舞台：首页不显示顶栏、铺满 CarPlay 分屏仪表盘；二级页固定顶栏 + 严格裁切滚动区
+        // 2) 右侧主舞台：首页不显示顶栏、铺满 CarPlay 分屏仪表盘；二级页顶栏延后到首次切页时再创建，减负冷启动首帧
         val main = col()
         main.clipChildren = true
         main.clipToPadding = true
-
-        val hWrap = col()
-        hWrap.setBackgroundColor(c.rail)
-        val head = row(gravity = Gravity.CENTER_VERTICAL)
-        head.setPadding(dp(28), dp(6), dp(28), dp(6))
-        val titleCol = col(0, Gravity.CENTER_VERTICAL)
-        title = titleCol.add(label("", 32, c.tx, weight = 600).apply { letterSpacing = -0.02f })
-        subtitle = titleCol.add(label("", 17, c.mu, weight = 500))
-        head.add(titleCol, 0, WRAP, 1f)
-        headRight = head.add(FrameLayout(this))
-        hWrap.addZ(head, MATCH, HEAD_H)
-        hWrap.add(View(this).apply { setBackgroundColor(c.railLn) }, MATCH, maxOf(1, dp(1)))
-        headWrap = hWrap
-        main.add(hWrap, MATCH, WRAP)
+        mainCol = main
+        headWrap = null
+        title = null
+        subtitle = null
+        headRight = null
 
         // 严格开启 clipChildren & clipToPadding：滚动内容绝对不会上溢遮挡顶部标题和按钮！
         content = main.add(FrameLayout(this).apply {
@@ -393,6 +408,26 @@ class MainActivity : Activity() {
         shell = stageFrame
         root.addView(stageFrame, 1, FrameLayout.LayoutParams(MATCH, MATCH))
         show(page)
+    }
+
+    /** 懒加载二级页固定顶栏：开机冷启动停在首页时不创建这套视图。 */
+    private fun ensureHeader() {
+        if (headWrap != null) return
+        val main = mainCol ?: return
+        val c = Theme.c
+        val hWrap = col()
+        hWrap.setBackgroundColor(c.rail)
+        val head = row(gravity = Gravity.CENTER_VERTICAL)
+        head.setPadding(dp(28), dp(6), dp(28), dp(6))
+        val titleCol = col(0, Gravity.CENTER_VERTICAL)
+        title = titleCol.add(label("", 32, c.tx, weight = 600).apply { letterSpacing = -0.02f })
+        subtitle = titleCol.add(label("", 17, c.mu, weight = 500))
+        head.add(titleCol, 0, WRAP, 1f)
+        headRight = head.add(FrameLayout(this))
+        hWrap.addZ(head, MATCH, HEAD_H)
+        hWrap.add(View(this).apply { setBackgroundColor(c.railLn) }, MATCH, maxOf(1, dp(1)))
+        headWrap = hWrap
+        main.addView(hWrap, 0, LinearLayout.LayoutParams(MATCH, WRAP))
     }
 
     /** 二级页顶栏右上角默认控件：圆形昼夜钮 + 合并胶囊「切换手机 | + 配对新手机」。 */
@@ -451,22 +486,19 @@ class MainActivity : Activity() {
                 if (lastActiveDock != -1 && k != lastActiveDock && k != activeDock) continue
                 val item = dockItems[k] ?: continue
                 val bar = dockBars[k] ?: continue
-                val lbl = dockLabels[k] ?: continue
                 val on = k == activeDock
-                item.background = if (on) box(c.sel, dp(16).toFloat()) else pressable(Color.TRANSPARENT, 16)
+                item.background = if (on) box(c.sel, dp(18).toFloat()) else pressable(Color.TRANSPARENT, 18)
                 bar.background = if (on) box(c.ac, dp(2).toFloat()) else null
                 bar.visibility = if (on) View.VISIBLE else View.INVISIBLE
-                lbl.setTextColor(if (on) c.tx else c.mu)
-                lbl.typeface = weight(if (on) 600 else 500)
             }
             lastActiveDock = activeDock
         }
         gridLauncher?.showSplit = i != 0
-        headWrap?.visibility = if (i == 0) View.GONE else View.VISIBLE
-
         if (i == 0) {
-            if (headRight!!.childCount > 0 && headRight!!.getChildAt(0) !== cachedDefaultActions) {
-                headRight!!.removeAllViews()
+            headWrap?.visibility = View.GONE
+            val hr = headRight
+            if (hr != null && hr.childCount > 0 && hr.getChildAt(0) !== cachedDefaultActions) {
+                hr.removeAllViews()
             }
             val homeBody = cachedHomeBody ?: scroll(connectPage(this).content, fullBleed = true).also { cachedHomeBody = it }
             if (content!!.childCount != 1 || content!!.getChildAt(0) !== homeBody) {
@@ -477,6 +509,8 @@ class MainActivity : Activity() {
             return
         }
 
+        ensureHeader()
+        headWrap?.visibility = View.VISIBLE
         val p: Page = when (i) {
             1 -> commonPage(this)
             2 -> displayPage(this)
@@ -525,7 +559,7 @@ class MainActivity : Activity() {
     private fun sessionChanged() {
         val c = Theme.c
         val on = Session.state == Session.CONNECTED
-        if (on != wasOn) gridWrap?.background = if (on) pressable(c.sel, 16) else pressable(c.ctl, 16)
+        if (on != wasOn) gridWrap?.background = if (on) pressable(c.sel, 18) else pressable(c.ctl, 18)
         if (!projection.active) dockHeader?.refresh()
         if (!on) {
             userLeftProjection = false
@@ -599,7 +633,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        const val DOCK_W = 136
+        const val DOCK_W = 116
         const val HEAD_H = 88
 
         /** 左侧真实 iOS CarPlay 窄 Dock 的 6 枚 Squircle 图标入口。 */

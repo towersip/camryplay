@@ -31,6 +31,7 @@ class Arrivals(private val clock: Int) {
     private var started = false
     private var at = 0L
     private var time = 0
+    val rtpTime: Long get() = time.toLong() and 0xffffffffL
     private var sequence = 0
     private var firstAt = 0L
     private var sent = 0L           // 从 [firstAt] 那一包起，手机的时间走了多少

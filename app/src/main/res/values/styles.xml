@@ -3,12 +3,12 @@
     <color name="launch">#0E0F10</color>
 
     <!--
-        点开 app 到第一帧画出来之间，系统先按这个主题垫一张预览。
-        用和夜间界面一样的底色、一开始就不带顶栏：接到真正的界面时不换色、不跳动。
+        点开 app 到第一帧画出来之间，系统先按这个主题垫一张静态预览（曜石底色 + 居中徽标），
+        避免冷启动过渡期出现死黑空白屏；一开始就不带顶栏，接到真正界面时不跳动。
         顶栏要不要显示由 MainActivity 按设置再定。
     -->
     <style name="App" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@color/launch</item>
+        <item name="android:windowBackground">@drawable/bg_launch</item>
         <item name="android:windowFullscreen">true</item>
     </style>
 </resources>

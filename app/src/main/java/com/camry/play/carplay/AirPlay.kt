@@ -69,6 +69,9 @@ class AirPlay(
         /** 一包音频，已经解密，[off] 前面 12 字节是包头。在这一路自己的线程上调；buf 只在这次调用里有效。 */
         fun onAudio(id: Int, buf: ByteArray, off: Int, len: Int)
 
+        /** 这一路音频在 [nowNs] 时刻实际已经播出的 RTP 采样位置；未提供时返回 -1L，退回时间推算。 */
+        fun onAudioSampleTime(id: Int, nowNs: Long): Long = -1L
+
         /** 这一路关了。和 [onAudio] 在同一个线程上，所以两者不会同时发生。 */
         fun onAudioClose(id: Int)
 
@@ -177,17 +180,36 @@ class AirPlay(
     /** 媒体键按一下：发序号，再发 0。没在投屏返回 false。 */
     fun mediaKey(key: Int): Boolean {
         val s = session ?: return false
-        s.hid(Info.MEDIA, byteArrayOf(key.toByte()))
-        s.hid(Info.MEDIA, byteArrayOf(Info.KEY_NONE.toByte()))
-        return true
+        return s.hidPair(Info.MEDIA, byteArrayOf(key.toByte()), byteArrayOf(Info.KEY_NONE.toByte()))
+    }
+
+    /** 发送 CarPlay 原生 HID Home 键（AC Home 0x0223），用于从全屏应用切回分屏仪表盘。 */
+    fun homeKey(): Boolean = mediaKey(Info.KEY_HOME)
+
+    /** 设置修改要等手机重新获取 /info 才生效。按键坐标跟随当前会话上报的布局。 */
+    internal val dockBottom: Boolean get() = session?.display?.dockBottom ?: config.dockBottom
+
+    /** 在 CarPlay 画面 (x, y) 发送一次成对的按下+抬起触控事件（走可靠 FIFO 命令队列，不被移动合帧吞掉）。 */
+    fun tap(x: Int, y: Int): Boolean {
+        val s = session ?: return false
+        val display = s.display
+        val cx = x.coerceIn(0, maxOf(0, display.width - 1))
+        val cy = y.coerceIn(0, maxOf(0, display.height - 1))
+        val loX = (cx and 0xff).toByte()
+        val hiX = (cx shr 8).toByte()
+        val loY = (cy and 0xff).toByte()
+        val hiY = (cy shr 8).toByte()
+        return s.hidPair(
+            Info.TOUCH,
+            byteArrayOf(0, 1, loX, hiX, loY, hiY, 1, 0, 0, 0, 0, 0),
+            byteArrayOf(0, 0, loX, hiX, loY, hiY, 1, 0, 0, 0, 0, 0),
+        )
     }
 
     /** 电话键按一下（[Info.PHONE_HOOK] 接听、[Info.PHONE_DROP] 挂断），再松开。没在投屏返回 false。 */
     fun phoneKey(key: Int): Boolean {
         val s = session ?: return false
-        s.hid(Info.PHONE, byteArrayOf(key.toByte()))
-        s.hid(Info.PHONE, byteArrayOf(Info.KEY_NONE.toByte()))
-        return true
+        return s.hidPair(Info.PHONE, byteArrayOf(key.toByte()), byteArrayOf(Info.KEY_NONE.toByte()))
     }
 
     /** 通知手机在 CarPlay 画面打开指定界面（例如 "mobilephone:" 拨号页）。没在投屏返回 false。 */
@@ -224,6 +246,8 @@ class AirPlay(
 
     private inner class Session(private val control: Socket) {
         private val peer: InetAddress = control.inetAddress
+        @Volatile var display = config
+            private set
         private val pairing = Pairing(id, store, { ready.getAndSet(null) }, random)
         @Volatile
         private var frames: Frames? = null
@@ -393,7 +417,10 @@ class AirPlay(
                         host.onSession(peer.hostAddress ?: "")
                     }
                 }
-                path.endsWith("/info") -> ok(PLIST, Info.build(config, id))
+                path.endsWith("/info") -> {
+                    display = config
+                    ok(PLIST, Info.build(display, id))
+                }
                 // 下面这些都要用握手换出来的密钥
                 shared == null && (method == "SETUP" || path.endsWith("/auth-setup")) -> throw IOException("手机没过握手就发了 $method")
                 path.endsWith("/auth-setup") -> {
@@ -555,7 +582,12 @@ class AirPlay(
             post(Plist.encode(p))
         }
 
-        fun hid(uid: String, report: ByteArray) = post(Plist.encode(linkedMapOf("type" to "hidSendReport", "uuid" to uid, "hidReport" to report)))
+        fun hidPair(uid: String, down: ByteArray, up: ByteArray): Boolean {
+            val box = outbox ?: return false
+            if (ended) return false
+            fun body(report: ByteArray) = Plist.encode(linkedMapOf("type" to "hidSendReport", "uuid" to uid, "hidReport" to report))
+            return box.commandPair(body(down), body(up), tap = uid == Info.TOUCH)
+        }
 
         private fun post(body: ByteArray) {
             val box = outbox ?: return
@@ -722,10 +754,12 @@ class AirPlay(
                     val at = a.firstAt
                     if (at != 0L) {
                         val now = System.nanoTime()
+                        val real = host.onAudioSampleTime(a.id, now)
                         m["streamConnectionID"] = a.conn
                         m["timestamp"] = ntp()
                         m["timestampRawNs"] = now
-                        m["sampleTime"] = (a.firstTime + (now - at) * a.clock / 1000000000L) and 0xffffffffL
+                        m["sampleTime"] = if (real >= 0L) (real and 0xffffffffL)
+                        else (a.firstTime + (now - at) * a.clock / 1000000000L) and 0xffffffffL
                     }
                     if (list == null) list = ArrayList()
                     list!!.add(m)
@@ -1108,11 +1142,14 @@ internal class Replies {
  * 放进去不会阻塞。触摸报告直接抄进预留的格子里，不分配内存。
  */
 internal class Outbox(private val size: Int = 64) {
-    private val bodies = arrayOfNulls<ByteArray>(size)       // 这一格是命令时放它的内容；是触摸时是 null
-    private val reports = ByteArray(size * 12)
+    private val capacity = size + 1      // 多一格只给最后一根手指抬起，避免满队列吞掉抬手后把下次点按当成拖动
+    private val bodies = arrayOfNulls<ByteArray>(capacity)   // 这一格是命令时放它的内容；是触摸时是 null
+    private val reports = ByteArray(capacity * 12)
     private var head = 0
     private var count = 0
     private var closed = false
+    private var touching = false
+    private var queuedTouching = false    // 最近一次入队的手势，可能与被丢弃的实际按下不同
 
     companion object {
         /** [take] 用它表示「取到的是一份触摸报告」。 */
@@ -1123,25 +1160,38 @@ internal class Outbox(private val size: Int = 64) {
     @Synchronized
     fun command(body: ByteArray): Boolean {
         if (closed) return true
-        if (count == size) return false
-        bodies[(head + count++) % size] = body
+        if (count >= size) return false
+        bodies[(head + count++) % capacity] = body
         (this as Object).notify()
         return true
     }
 
-    /** 放一份 12 字节的触摸报告。队列满了：最新那一格也是触摸就用新的盖掉它，否则丢掉这一份。 */
+    /** 按下、抬起必须一起入队。手指仍在屏幕上时，模拟点击会打断真实手势。 */
+    @Synchronized
+    fun commandPair(down: ByteArray, up: ByteArray, tap: Boolean): Boolean {
+        if (closed || size - count < 2 || (tap && touching)) return false
+        bodies[(head + count++) % capacity] = down
+        bodies[(head + count++) % capacity] = up
+        (this as Object).notify()
+        return true
+    }
+
+    /** 满队列只合并仍在按着的触摸，不能覆盖命令或已经排队的抬手。 */
     @Synchronized
     fun touch(report: ByteArray) {
         if (closed) return
+        touching = report[1].toInt() != 0 || report[7].toInt() != 0
+        if (count == capacity || !touching && !queuedTouching) return
         val at: Int
-        if (count == size) {
-            at = (head + count - 1) % size
-            if (bodies[at] != null) return
+        if (count == size && touching) {
+            at = (head + count - 1) % capacity
+            if (bodies[at] != null || !queuedTouching) return
         } else {
-            at = (head + count++) % size
+            at = (head + count++) % capacity
             (this as Object).notify()
         }
         System.arraycopy(report, 0, reports, at * 12, 12)
+        queuedTouching = touching
     }
 
     /**
@@ -1159,7 +1209,7 @@ internal class Outbox(private val size: Int = 64) {
         }
         if (closed) return null
         val at = head
-        head = (head + 1) % size
+        head = (head + 1) % capacity
         count--
         val body = bodies[at]
         bodies[at] = null

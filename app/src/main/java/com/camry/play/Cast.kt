@@ -168,7 +168,13 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         Bluetooth.proceed()
         Wired.proceed()
         Logs.core("投屏已就绪，端口 $PORT，设备号 ${id.deviceId}，车型 ${Car.model}")
-        icon.value
+        // 车机图标最早在 /info 才用到（并且已有按需 lazy 兜底），延后到首帧画完后再低优先级预热，不占开机黄金窗口
+        Startup.onUiReady(fallbackDelayMs = 4_000L) {
+            Thread({ icon.value }, "cast-icon").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }.start()
+        }
     }
 
     /** 投屏服务好了：交给界面用，把先前记着的昼夜补给它。 */
@@ -336,12 +342,38 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         return true
     }
 
+    /** MODE 键切换 CarPlay 整屏/分屏的交替状态：false 下次点分屏地图区展开整屏，true 下次发原生 Home 键回分屏。 */
+    @Volatile
+    private var modeExpanded = false
+
     /**
-     * 方向盘 MODE 键按下。我们在前台或者正在投屏时拦下：原厂会切到下一个音源，投屏的音乐就断了，还会弹出它的页面。
+     * 方向盘 MODE 键按下：
+     * - 0 不拦截：交还原厂切音源；
+     * - 1 仅拦截：在前台或投屏时拦下，避免切走音源打断音乐；
+     * - 2 全屏/分屏：拦下；投屏中按一下点按分屏左侧地图区展开整屏（兼容高德/百度/苹果地图），再按一下发原生 HID Home 键（0x0223）回分屏。
      * 返回 false 还给车机。
      */
     fun modeKey(): Boolean {
-        if (!Prefs.on(Prefs.BLOCK_MODE) || !Video.front && iap == null) return false
+        val mode = Prefs[Prefs.BLOCK_MODE]
+        if (mode == 0 || !Video.front && iap == null) return false
+        if (mode == 2 && iap != null && Session.state == Session.CONNECTED) {
+            val a = air
+            if (a != null) {
+                val toFull = !modeExpanded
+                val ok = if (toFull) {
+                    val dockBottom = a.dockBottom
+                    a.tap(if (dockBottom) 380 else 450, if (dockBottom) 310 else 360)
+                } else {
+                    a.homeKey()
+                }
+                if (ok) {
+                    modeExpanded = toFull
+                    showCarPlayScreen()
+                    Logs.core(if (toFull) "方向盘 MODE 键按下，展开 CarPlay 整屏" else "方向盘 MODE 键按下，切回 CarPlay 分屏")
+                    return true
+                }
+            }
+        }
         Logs.core("方向盘 MODE 键按下，拦下了")
         return true
     }
@@ -374,6 +406,7 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     }
 
     override fun onSession(phone: String) {
+        modeExpanded = false
         Bluetooth.joined()
         Video.begin()
         val t = HandlerThread("iap2")
@@ -433,9 +466,12 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     override fun onAudio(id: Int, buf: ByteArray, off: Int, len: Int) = Audio.data(id, buf, off, len)
 
+    override fun onAudioSampleTime(id: Int, nowNs: Long): Long = Audio.sampleTime(id, nowNs)
+
     override fun onAudioClose(id: Int) = Audio.close(id)
 
     override fun onSessionEnd(reason: String) {
+        modeExpanded = false
         val t: HandlerThread?
         val h: Handler?
         val g: Guide?

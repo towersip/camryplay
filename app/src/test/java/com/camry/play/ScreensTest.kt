@@ -385,6 +385,12 @@ class ScreensTest {
         assertFalse(active(a))
         assertFalse(active(b))
         assertTrue("断开后必须补建首页", (shell.get(b) as View).visibility == View.VISIBLE)
+        val headWrap = MainActivity::class.java.getDeclaredField("headWrap").apply { isAccessible = true }
+        assertTrue("停在首页时不应提前创建隐藏的二级页顶栏", headWrap.get(b) == null)
+        b.show(3)
+        assertTrue("切到二级页后才按需创建顶栏", (headWrap.get(b) as View).visibility == View.VISIBLE)
+        b.show(0)
+        assertTrue("回到首页后顶栏隐藏", (headWrap.get(b) as View).visibility == View.GONE)
     }
 
     /** 显示着顶栏（车机上 71 像素）时，常用设置页最后一行仍整行看得见。 */
@@ -403,6 +409,9 @@ class ScreensTest {
         assertEquals(720 - 71 - MainActivity.HEAD_H - 1, page.height)
         assertEquals("常用页最后一行没被压扁", 84, last.height)
         assertTrue("常用页最后一行到 ${padWrap.paddingTop + last.bottom}，只有 ${page.height}", padWrap.paddingTop + last.bottom <= page.height)
+        val gridWrap = MainActivity::class.java.getDeclaredField("gridWrap").apply { isAccessible = true }.get(a) as View
+        val sideCol = gridWrap.parent as View
+        assertTrue("显示顶栏时左下分屏键仍保留充足下边距，实际 ${sideCol.height - gridWrap.bottom}px", sideCol.height - gridWrap.bottom >= 18)
         Prefs[Prefs.TOP_BAR] = 0
     }
 
@@ -680,6 +689,7 @@ class ScreensTest {
     fun allInteractiveFlowsWorkEndToEnd() {
         val main = shadowOf(Looper.getMainLooper())
         Prefs.init(org.robolectric.RuntimeEnvironment.getApplication())
+        // Demo 的 night 参数会改为跟随车灯，延迟到达的模拟车灯状态会覆盖初始黑夜。
         Prefs[Prefs.APPEARANCE] = 2
         Prefs[Prefs.METER_NAME] = 0
         Prefs[Prefs.DEBUG] = 1
@@ -690,8 +700,7 @@ class ScreensTest {
             Intent(Intent.ACTION_MAIN)
                 .putExtra("demo", "ok")
                 .putExtra("page", 0)
-                .putExtra("key", 1)
-                .putExtra("night", 1),
+                .putExtra("key", 1),
         ).setup()
         val a = controller.get()
         main.idle()
@@ -716,12 +725,44 @@ class ScreensTest {
             MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }.get(a)
                 .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
 
-        // 1) 左侧 Dock 6 枚入口逐一点击切换，同时检查二级页顶栏主/副标题开启字体留白且不被垂向裁切
+        fun findByDesc(desc: String): View {
+            fun walk(v: View): View? {
+                if (v.contentDescription?.toString() == desc) return v
+                if (v is ViewGroup) {
+                    for (idx in 0 until v.childCount) walk(v.getChildAt(idx))?.let { return it }
+                }
+                return null
+            }
+            return walk(a.window.decorView) ?: throw AssertionError("找不到 contentDescription=$desc 的控件")
+        }
+
+        // 1) 左侧纯图标 Dock 6 枚大号入口逐一点击切换，验证无文字标签、图标放大、底栏按键有充足下边距，并检查二级页顶栏留白
+        val dockItemsField = MainActivity::class.java.getDeclaredField("dockItems").apply { isAccessible = true }
+        val gridWrapField = MainActivity::class.java.getDeclaredField("gridWrap").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val dockItems = dockItemsField.get(a) as Array<ViewGroup?>
+        for ((idx, item) in dockItems.withIndex()) {
+            assertTrue("Dock 第 $idx 项应已创建", item != null)
+            for (cIdx in 0 until item!!.childCount) {
+                assertFalse("Dock 菜单应为纯图标，不应包含文字标签", item.getChildAt(cIdx) is TextView)
+            }
+            val badge = (0 until item.childCount).map { item.getChildAt(it) }
+                .first { it is com.camry.play.ui.SquircleBadge }
+            assertTrue("Dock 图标应放大到 >= 56px，实际 ${badge.width}×${badge.height}", badge.width >= 56 && badge.height >= 56)
+        }
+        val gridWrap = gridWrapField.get(a) as View
+        val sideCol = gridWrap.parent as View
+        assertTrue("左下分屏键应放大到 >= 60px，实际 ${gridWrap.width}×${gridWrap.height}", gridWrap.width >= 60 && gridWrap.height >= 60)
+        assertTrue(
+            "左下分屏键必须留有充足下边距（>= 18px），实际 ${sideCol.height - gridWrap.bottom}px",
+            sideCol.height - gridWrap.bottom >= 18,
+        )
+
         val dockTargets = listOf("导航" to 3, "媒体" to 4, "显示" to 2, "设置" to 5, "诊断" to 7, "首页" to 0)
         val titleField = MainActivity::class.java.getDeclaredField("title").apply { isAccessible = true }
         val subField = MainActivity::class.java.getDeclaredField("subtitle").apply { isAccessible = true }
         for ((label, expectedPage) in dockTargets) {
-            clickClickableAncestor(findExact(label).first())
+            clickClickableAncestor(findByDesc(label))
             assertEquals("点击 Dock[$label]", expectedPage, a.page)
             if (expectedPage != 0) {
                 val tv = titleField.get(a) as TextView
@@ -736,6 +777,11 @@ class ScreensTest {
                 )
             }
         }
+        // 在二级页点击左下分屏键应返回首页
+        a.show(5)
+        main.idle()
+        clickClickableAncestor(findByDesc("分屏与投屏"))
+        assertEquals("二级页点左下分屏键回到首页", 0, a.page)
 
         // 2) 首页快捷入口 + 返回首页（左下分屏键与返回键）
         clickClickableAncestor(findExact("导航 HUD").first())
@@ -779,9 +825,15 @@ class ScreensTest {
         assertFalse("关闭弹窗", hasOverlay())
         assertFalse("关闭传包弹窗后停止服务", com.camry.play.update.UpdateUploadServer.running)
 
-        // 5) 日志页 -> 硬件诊断 3 个标签页 -> 返回日志页
+        // 5) 日志页 -> 硬件自检（正式版随调试模式显隐）-> 3 个标签页 -> 返回日志页
         a.show(7)
         main.idle()
+        Prefs[Prefs.DEBUG] = 0
+        main.idle()
+        assertEquals("关闭调试模式时仅调试构建保留硬件自检入口", BuildConfig.DEBUG_PAGE, findExact("硬件自检").isNotEmpty())
+        Prefs[Prefs.DEBUG] = 1
+        main.idle()
+        assertTrue("开启调试模式后无论正式版/调试版均显示硬件自检入口", findExact("硬件自检").isNotEmpty())
         clickClickableAncestor(findExact("硬件自检").first())
         assertEquals(6, a.page)
         clickClickableAncestor(findExact("导航 → HUD").first())
@@ -801,7 +853,7 @@ class ScreensTest {
         clickClickableAncestor(findExact("完成").first())
         assertFalse("关闭切换手机弹窗", hasOverlay())
 
-        assertTrue("初始黑夜", Theme.c === Theme.night)
+        assertTrue("初始黑夜，外观=${Prefs[Prefs.APPEARANCE]}，车灯=${Car.night}", Theme.c === Theme.night)
         Prefs[Prefs.APPEARANCE] = 1
         main.idle()
         assertTrue("切到白天", Theme.c === Theme.day)

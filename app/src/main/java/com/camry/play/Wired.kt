@@ -234,6 +234,7 @@ internal object Wired {
         again = false
         val auto = mode == "auto"
         connecting = auto
+        if (auto) Chip.wake()
         there = false
         tell = "正在启动"
         step = 0

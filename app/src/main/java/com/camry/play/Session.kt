@@ -12,7 +12,7 @@ object Session {
     const val FAILED = 3
     const val STAGES = 4
 
-    var state = IDLE
+    @Volatile var state = IDLE   // 方向盘按键回调也要判断首帧是否已到
         private set
     var phone = ""
         private set
@@ -72,6 +72,8 @@ object Session {
 
     /** 发现手机，开始连接。[now] 用开机以来的毫秒数。 */
     fun begin(phone: String, now: Long, wired: Boolean = false) {
+        Video.wake()
+        Chip.wake()
         keep()
         this.phone = phone
         this.wired = wired

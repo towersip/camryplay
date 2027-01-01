@@ -29,7 +29,7 @@ object Prefs {
     val METER_LYRICS = Pref("meter_lyrics", 0) // 音乐软件把歌词放进歌名时显示歌词；关着换回歌名
     val METER_ICON = Pref("meter_icon", 12)    // 仪表媒体页的图标编号，METER_NAME 开着才有用
     val VOICE_KEY = Pref("voice_key", 0)       // 0 Siri 1 车机语音
-    val BLOCK_MODE = Pref("block_mode", 0)     // 在前台或投屏时拦下方向盘 MODE 键
+    val BLOCK_MODE = Pref("block_mode", 0)     // 方向盘 MODE 键：0 不拦截（切音源） 1 仅拦截 2 切换 CarPlay 整屏/分屏
     val DUCK = Pref("duck", 1)                 // 播报降音。以车机里的实际情况为准，见 [Car.readDuck]
     val NO_SPEECH = Pref("no_speech", 0)       // 禁用腾讯语音。这三项以系统里的实际情况为准，见 [Stock]
     val NO_FLOW = Pref("no_flow", 0)           // 禁用爱趣听
@@ -39,7 +39,7 @@ object Prefs {
     val BOTTOM_BAR = Pref("bottom_bar", 0)
     val BAND = Pref("band", 0)                 // 0 = 5 GHz 1 = 2.4 GHz
     val SPEED = Pref("speed", 1)               // 取不到车速时用：0 慢 30 / 1 中 60 / 2 快 100
-    val DEBUG = Pref("debug", 0)               // 调试模式：记录全部日志，可导出
+    val DEBUG = Pref("debug", 0)               // 调试模式：记录全部日志，可导出，开放硬件自检
     val AUTO_UPDATE = Pref("auto_update", 1)   // 启动后定期在后台静默检查更新（只检查，不自动下载）
     val NIGHT = Pref("night", 0)               // 不是设置：上次车灯开没开。启动时先按它出界面，免得先白后黑
 
@@ -57,6 +57,9 @@ object Prefs {
     operator fun get(p: Pref): Int = if (::sp.isInitialized) sp.getInt(p.key, p.def) else p.def
 
     fun on(p: Pref): Boolean = get(p) != 0
+
+    /** 调试构建常驻硬件自检入口，正式版跟随「调试模式」。 */
+    internal val debugPageEnabled: Boolean get() = BuildConfig.DEBUG_PAGE || on(DEBUG)
 
     operator fun set(p: Pref, v: Int) {
         if (get(p) == v) return

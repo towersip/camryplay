@@ -6,6 +6,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * H.264 硬解上屏。画面流的线程把帧塞进解码器，另一个线程把解出来的帧放到 Surface 上；
@@ -49,6 +51,7 @@ object Video {
     var host: Host? = null
 
     private val lock = Any()
+    @Volatile private var startGate: CountDownLatch? = null
 
     /** Surface 每来一次、没一次就加一。系统每次给的是同一个 Surface 对象，靠它认不出换没换过。在 [lock] 里动。 */
     private var turn = 0
@@ -92,13 +95,20 @@ object Video {
         first = false
         sets = null
         rxPrioThread = null
+        wake()
     }
 
-    /** 界面的 Surface 有了，或者没了（null）。在主线程调。 */
-    fun surface(s: Surface?) {
+    /** 立即唤醒正在错峰等待创建的解码器线程（首页首帧画完或开始连接时调用）。 */
+    fun wake() {
+        startGate?.countDown()
+    }
+
+    /** 界面的 Surface 有了，或者没了（null）。在主线程调。[deferMs] 大于 0 时暂缓拉起 MediaCodec，避免与首帧抢占调度。 */
+    fun surface(s: Surface?, deferMs: Long = 0L) {
         if (s != null) Startup.mark("画面窗口就绪")
         val old: MediaCodec?
         val mine: Int
+        val gate = if (s != null && deferMs > 0L) CountDownLatch(1) else null
         val since = SystemClock.uptimeMillis() - failedAt
         if (s == null && failedAt != 0L && since < 3000) host?.log("解码器出错后 $since 毫秒，系统收走了画面")
         synchronized(lock) {
@@ -106,7 +116,11 @@ object Video {
             old = codec
             codec = null
             activeSurface = s
-            if (s != null) keeping = true
+            keeping = s != null
+            // 每一代 Surface 单独等待，换窗口只唤醒上一代，让它检查 turn 后退出。
+            val previous = startGate
+            startGate = gate
+            previous?.countDown()
         }
         // Surface 要销毁了：先让解码器停下。只在界面进出后台时发生。
         // 不能一直等：解码器可能正在等这个 Surface 腾出一格，而我们不返回它就不会销毁，两边会互相等死
@@ -117,14 +131,24 @@ object Video {
             t.join(STOP_MS)
             if (t.isAlive) host?.log("解码器 $STOP_MS 毫秒没停下来，不等了")
         }
-        if (s != null) Thread({ keep(s, mine) }, "video").start()
+        if (s != null) Thread({
+            if (gate != null) {
+                try {
+                    gate.await(deferMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    // 提前结束等待，仍要核对窗口。
+                }
+                synchronized(lock) { if (turn != mine) return@Thread }
+            }
+            keep(s, mine)
+        }, "video").start()
     }
 
     /** 让解码器一直在，直到这个 Surface 没了：出错就重建。 */
     private fun keep(s: Surface, mine: Int) {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
-        var fails = 0
         try {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            var fails = 0
             while (true) {
                 val frames = run(s, mine)
                 if (frames < 0) return
@@ -174,12 +198,13 @@ object Video {
             host?.log("解码器建不起来：${e.message}")
             return 0
         }
-        synchronized(lock) {
-            if (turn != mine) {
-                release(c)
-                return -1
-            }
-            codec = c
+        val stale = synchronized(lock) {
+            if (turn == mine) codec = c
+            turn != mine
+        }
+        if (stale) {
+            release(c)   // 硬解释放可能阻塞，不能拿着主线程换窗口所需的锁。
+            return -1
         }
         // 会话已经在跑（界面从后台回来）：要一个关键帧才能接上
         val back = sets != null

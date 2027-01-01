@@ -88,6 +88,67 @@ class BootTest {
     }
 
     @Test
+    fun uiReadyReleasesDeferredStartupTasksOnceOrAfterFallback() {
+        Logs.clear()
+        Startup.begin()
+        var ran = 0
+        Startup.onUiReady(2_500L) { ran++ }
+        assertEquals("首帧前不应提前执行非关键任务", 0, ran)
+        Startup.markOnce("进入主界面")
+        Startup.markOnce("进入主界面")
+        Startup.signalUiReady()
+        Startup.signalUiReady()
+        assertEquals("首帧绘制完成应立即放行且只执行一次", 1, ran)
+        ShadowLooper.idleMainLooper(3_000, TimeUnit.MILLISECONDS)
+        assertEquals("兜底定时器到期不应重复执行", 1, ran)
+        val out = java.io.ByteArrayOutputStream()
+        Logs.dump(out, true)
+        val text = out.toString("UTF-8")
+        assertEquals(1, Regex("进入主界面").findAll(text).count())
+        assertEquals(1, Regex("首页首帧绘制完成").findAll(text).count())
+
+        // 未打开界面时，兜底定时应自动放行
+        Startup.begin()
+        var fallbackRan = 0
+        Startup.onUiReady(1_500L) { fallbackRan++ }
+        ShadowLooper.idleMainLooper(1_499, TimeUnit.MILLISECONDS)
+        assertEquals(0, fallbackRan)
+        ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
+        assertEquals(1, fallbackRan)
+    }
+
+    @Test
+    fun startupTimeoutOnlyReleasesItsOwnTask() {
+        Startup.begin()
+        val ran = mutableListOf<String>()
+        Startup.onUiReady(2_500L) { ran.add("services") }
+        Startup.onUiReady(4_000L) { ran.add("icon") }
+        ShadowLooper.idleMainLooper(2_500, TimeUnit.MILLISECONDS)
+        assertEquals(listOf("services"), ran)
+        assertFalse("后台启动超时并不表示首页已绘制", Startup.isUiReady)
+
+        Startup.onUiReady(2_500L) { ran.add("late") }
+        ShadowLooper.idleMainLooper(1_500, TimeUnit.MILLISECONDS)
+        assertEquals(listOf("services", "icon"), ran)
+        Startup.signalUiReady()
+        assertTrue(Startup.isUiReady)
+        ShadowLooper.idleMainLooper(2_500, TimeUnit.MILLISECONDS)
+        assertEquals(listOf("services", "icon", "late"), ran)
+    }
+
+    @Test
+    fun bootLaunchDisablesTransitionAnimation() {
+        Boot().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+        ShadowLooper.idleMainLooper(Boot.AFTER_HOME_MS, TimeUnit.MILLISECONDS)
+        val started = shadowOf(app).nextStartedActivity
+        assertEquals(MainActivity::class.java.name, started?.component?.className)
+        assertTrue(
+            "开机自启应跳过系统转场动画以缩短首帧空窗",
+            ((started?.flags ?: 0) and Intent.FLAG_ACTIVITY_NO_ANIMATION) != 0,
+        )
+    }
+
+    @Test
     fun opensOncePerPowerOn() {
         val main = MainActivity::class.java.name
         for ((first, second) in listOf(Intent.ACTION_BOOT_COMPLETED to Boot.RESUME, Boot.RESUME to Intent.ACTION_BOOT_COMPLETED)) {
@@ -161,13 +222,12 @@ class BootTest {
     /** 开关开着：上电 15 秒后把 USB 口切到 adb，同一次上电只切一次。关着不切。 */
     @Test
     fun opensAdbOnceAWhileAfterPowerOn() {
-        // 不带「调试」页的安装包不认这个开关，发版流程就是那样跑测试的
-        org.junit.Assume.assumeTrue(BuildConfig.DEBUG_PAGE)
         val called = java.util.concurrent.Semaphore(0)
         val was = Boot.adb
         Boot.adb = { called.release(); null }
         fun pass(ms: Long) = ShadowLooper.idleMainLooper(ms, TimeUnit.MILLISECONDS)
         try {
+            Prefs[Prefs.DEBUG] = 1
             Boot().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
             pass(Boot.ADB_MS * 2)
             assertFalse("关着不切", called.tryAcquire(200, TimeUnit.MILLISECONDS))
@@ -190,6 +250,41 @@ class BootTest {
             assertFalse("正在用有线，不切", called.tryAcquire(200, TimeUnit.MILLISECONDS))
         } finally {
             running(false)
+            Prefs[Prefs.DEBUG] = 0
+            Prefs[Prefs.BOOT_ADB] = 0
+            Boot.adb = was
+        }
+    }
+
+    @Test
+    fun bootAdbRequiresOptInAtPowerOnAndAtExecution() {
+        val called = java.util.concurrent.Semaphore(0)
+        val was = Boot.adb
+        Boot.adb = { called.release(); null }
+        fun changeDuringDelay(pref: Pref, from: Int, to: Int) {
+            Prefs[pref] = from
+            set("openedAt", 0L)
+            Boot().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+            ShadowLooper.idleMainLooper(Boot.ADB_MS - 1, TimeUnit.MILLISECONDS)
+            Prefs[pref] = to
+            ShadowLooper.idleMainLooper(1, TimeUnit.MILLISECONDS)
+            assertFalse("${pref.key} 从 $from 改为 $to 时不应切换 USB", called.tryAcquire(200, TimeUnit.MILLISECONDS))
+            Prefs[pref] = 1
+        }
+        try {
+            Prefs[Prefs.BOOT_ADB] = 1
+            Prefs[Prefs.DEBUG] = 1
+            if (!BuildConfig.DEBUG_PAGE) {
+                changeDuringDelay(Prefs.DEBUG, 0, 1)
+                changeDuringDelay(Prefs.DEBUG, 1, 0)
+            }
+            changeDuringDelay(Prefs.BOOT_ADB, 0, 1)
+            changeDuringDelay(Prefs.BOOT_ADB, 1, 0)
+            changeDuringDelay(Prefs.AUTO_START, 1, 0)
+        } finally {
+            Prefs[Prefs.DEBUG] = 0
+            Prefs[Prefs.BOOT_ADB] = 0
+            Prefs[Prefs.AUTO_START] = 1
             Boot.adb = was
         }
     }

@@ -36,8 +36,11 @@ class CallKeyTest {
         target.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(target, value)
     }
 
-    private fun attachMockSession(): Pair<AirPlay, Outbox> {
-        val cfg = Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, 250, 60, null, "Toyota")
+    private fun config(dockBottom: Boolean) =
+        Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, 250, 60, null, "Toyota", dockBottom = dockBottom)
+
+    private fun attachMockSession(dockBottom: Boolean = false): Pair<AirPlay, Outbox> {
+        val cfg = config(dockBottom)
         val id = Identity(ByteArray(32), ByteArray(64), "AA:BB:CC:DD:EE:FF")
         val air = AirPlay(cfg, id, Cast, Chip.mfi, { ByteArray(it) }, Cast)
         val fakeSock = object : Socket() {
@@ -67,6 +70,10 @@ class CallKeyTest {
         Car.onTrack = null
         Prefs[Prefs.WHEEL] = 1
         Prefs[Prefs.DOUBLE_PAUSE] = 0
+        Prefs[Prefs.BLOCK_MODE] = 0
+        Prefs[Prefs.DOCK] = 0
+        setField(Cast, "modeExpanded", false)
+        Video.front = false
         Session.end()
     }
 
@@ -152,5 +159,81 @@ class CallKeyTest {
         val callEntry = latencies.map { it as Map<*, *> }.first { it["audioType"] == "telephony" }
         assertEquals(40_000L, callEntry["inputLatencyMicros"])
         assertEquals(45_000L, callEntry["outputLatencyMicros"])
+    }
+
+    @Test
+    fun modeKeySupportsOffBlockAndFullscreenSplitToggle() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        Session.begin("iPhone 16 Pro", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 500L)
+        a.hideProjection()
+        a.show(MainActivity.BASE_PAGE)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        setField(Cast, "iap", Handler(Looper.getMainLooper()))
+        val (_, outbox) = attachMockSession()
+
+        // 0 = 不拦截：归还车机
+        Prefs[Prefs.BLOCK_MODE] = 0
+        assertFalse(Cast.modeKey())
+
+        // 1 = 仅拦截：吞掉按键但不向手机发任何 HID 报文
+        Prefs[Prefs.BLOCK_MODE] = 1
+        assertTrue(Cast.modeKey())
+        outbox.close()
+        assertEquals(null, outbox.take(ByteArray(12)))
+
+        // 队列已关时仍要拦下 MODE，但发送失败不能改变下一次的方向。
+        Prefs[Prefs.BLOCK_MODE] = 2
+        assertTrue(Cast.modeKey())
+
+        // 重新挂新队列测试 2 = 全屏/分屏 双向交替切换
+        val (air, box) = attachMockSession()
+        Prefs[Prefs.DOCK] = 0
+
+        // 第 1 次按下：模拟点击左侧分屏地图区 (450, 360) 展开整屏
+        assertTrue(Cast.modeKey())
+        val down1 = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
+        val up1 = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
+        assertEquals("hidSendReport", down1["type"])
+        assertEquals(Info.TOUCH, down1["uuid"])
+        val rDown1 = down1["hidReport"] as ByteArray
+        val rUp1 = up1["hidReport"] as ByteArray
+        assertEquals(12, rDown1.size)
+        assertEquals(1, rDown1[1].toInt())
+        assertEquals(0, rUp1[1].toInt())
+        assertEquals(450, (rDown1[2].toInt() and 0xff) or ((rDown1[3].toInt() and 0xff) shl 8))
+        assertEquals(360, (rDown1[4].toInt() and 0xff) or ((rDown1[5].toInt() and 0xff) shl 8))
+
+        // 第 2 次按下：发送原生 HID Home 键（序号 7 = AC Home 0x0223）回分屏
+        assertTrue(Cast.modeKey())
+        val homePress = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
+        val homeRelease = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
+        assertEquals(Info.MEDIA, homePress["uuid"])
+        assertEquals(Info.KEY_HOME, (homePress["hidReport"] as ByteArray)[0].toInt())
+        assertEquals(Info.KEY_NONE, (homeRelease["hidReport"] as ByteArray)[0].toInt())
+
+        // 改了程序坞设置但手机还没重连，仍使用上次上报的位置。
+        Prefs[Prefs.DOCK] = 1
+        air.config = config(dockBottom = true)
+        assertFalse(air.dockBottom)
+        // 新会话才使用底部程序坞坐标 (380, 310)。
+        val (_, bottomBox) = attachMockSession(dockBottom = true)
+        assertTrue(Cast.modeKey())
+        val down3 = Plist.decode(bottomBox.take(ByteArray(12))!!) as Map<*, *>
+        bottomBox.take(ByteArray(12))
+        val rDown3 = down3["hidReport"] as ByteArray
+        assertEquals(380, (rDown3[2].toInt() and 0xff) or ((rDown3[3].toInt() and 0xff) shl 8))
+        assertEquals(310, (rDown3[4].toInt() and 0xff) or ((rDown3[5].toInt() and 0xff) shl 8))
+
+        // 验证 HID 描述符包含 0x0223 (AC Home) 且最大序号 >= 7
+        val desc = Info.MEDIA_DESCRIPTOR
+        val hasAcHome = (0..desc.size - 3).any {
+            desc[it] == 0x0A.toByte() && desc[it + 1] == 0x23.toByte() && desc[it + 2] == 0x02.toByte()
+        }
+        assertTrue("MEDIA_DESCRIPTOR 必须声明 AC Home (0x0223)", hasAcHome)
+
+        controller.pause().stop().destroy()
     }
 }

@@ -4,13 +4,21 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.widget.FrameLayout
+import com.camry.play.ui.ArtCache
+import com.camry.play.ui.CarPlayWallpaperView
+import com.camry.play.ui.HeroCarView
+import com.camry.play.ui.Theme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
 
 /**
  * 在车机的系统版本（Android 7.1，API 25）的框架代码上把每一屏搭一遍、点一遍。
@@ -27,6 +35,62 @@ class Api25Test {
         val v = controller.get().window.decorView
         v.draw(Canvas(Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)))
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun firstDrawJoinsWallpaperPrewarm() {
+        val controller = Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val oldSync = ArtCache.syncRender
+        try {
+            ArtCache.syncRender = false
+            val view = CarPlayWallpaperView(controller.get())
+            controller.get().setContentView(view)
+            view.layout(0, 0, 320, 180)
+            assertTrue(view.isAttachedToWindow)
+            CarPlayWallpaperView.prewarm(Theme.c.isNight, 320, 180)
+            view.draw(Canvas(Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)))
+            shadowOf(view).clearWasInvalidated()
+            ArtCache.executor.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("预热结束后应让首帧使用纯色底的壁纸重绘", shadowOf(view).wasInvalidated())
+        } finally {
+            ArtCache.syncRender = oldSync
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun heroCarViewRetainsCacheAcrossTabDetach() {
+        val controller = Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val oldSync = ArtCache.syncRender
+        try {
+            ArtCache.syncRender = false
+            val box = FrameLayout(controller.get())
+            val hero = HeroCarView(controller.get())
+            // 异步绘制回调前会再布局，父容器也要保持与绘制请求相同的尺寸。
+            box.addView(hero, FrameLayout.LayoutParams(320, 200))
+            controller.get().setContentView(box)
+            hero.layout(0, 0, 320, 200)
+            assertTrue(hero.isAttachedToWindow)
+            shadowOf(hero).clearWasInvalidated()
+            hero.draw(Canvas(Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888)))
+            ArtCache.executor.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("首次异步画完应触发重绘显示车头位图", shadowOf(hero).wasInvalidated())
+
+            // 模拟切去二级页再切回首页：cachedHomeBody 复用同一个 HeroCarView
+            box.removeView(hero)
+            box.addView(hero, FrameLayout.LayoutParams(320, 200))
+            hero.layout(0, 0, 320, 200)
+            shadowOf(hero).clearWasInvalidated()
+            hero.draw(Canvas(Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888)))
+            ArtCache.executor.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse("切回首页应直接命中位图缓存，不应闪底色并重新异步渲染", shadowOf(hero).wasInvalidated())
+        } finally {
+            ArtCache.syncRender = oldSync
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test

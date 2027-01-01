@@ -19,6 +19,7 @@ object Info {
     const val KEY_PLAY_PAUSE = 3
     const val KEY_NEXT = 4
     const val KEY_PREVIOUS = 5
+    const val KEY_HOME = 7
 
     // 电话键同样
     const val PHONE_HOOK = 1
@@ -81,13 +82,34 @@ object Info {
         else -> 1
     }
 
-    private fun latency(type: Int, audioType: String?): Map<String, Any?> {
+    // ---- 音频缓冲与车机底层输出延迟估算（Info /info 上报与 Audio 播放缓冲共用同一套基准）
+    /** 车机 AudioFlinger + ALSA + 先锋功放估算固有输出延迟（微秒）。 */
+    internal const val HAL_MEDIA_LATENCY_US = 80_000
+    internal const val HAL_TALK_LATENCY_US = 15_000
+
+    /** 各音频流 AudioTrack 稳态垫底与起播预缓冲（毫秒）。 */
+    internal const val MUSIC_WIRELESS_CUSHION_MS = 300
+    internal const val MUSIC_WIRELESS_START_MS = 450
+    internal const val MUSIC_WIRED_CUSHION_MS = 120
+    internal const val MUSIC_WIRED_START_MS = 180
+    internal const val GUIDE_CUSHION_MS = 150
+    internal const val CALL_CUSHION_MS = 30
+    internal const val SIRI_CUSHION_MS = 40
+
+    private fun latency(type: Int, audioType: String?, musicRate: Int): Map<String, Any?> {
         val m = linkedMapOf<String, Any?>("type" to type)
         if (audioType != null) m["audioType"] = audioType
-        // 通话汇报接近真实值的低延迟估算，辅助 iPhone 端回声消除（AEC）窗口对齐
-        val isCall = audioType == "telephony"
-        m["inputLatencyMicros"] = if (isCall) 40_000 else 0
-        m["outputLatencyMicros"] = if (isCall) 45_000 else 0
+        val aacFrameUs = if (musicRate == 44100) 23_000 else 21_000
+        // 通话/Siri 报低延迟辅助回声消除与语音交互；仅音乐流如实上报稳态缓冲 + 解码/HAL 延迟供歌词与音画对齐；
+        // 导航播报与提示音（default / alert / type=101）保持 0，避免影响 iOS 播报调度、短提示音收尾或路口语音点位。
+        m["inputLatencyMicros"] = if (audioType == "telephony") 40_000 else 0
+        m["outputLatencyMicros"] = when {
+            audioType == "telephony" -> CALL_CUSHION_MS * 1000 + HAL_TALK_LATENCY_US
+            audioType == "speechRecognition" -> SIRI_CUSHION_MS * 1000 + HAL_TALK_LATENCY_US
+            type == 102 -> MUSIC_WIRELESS_CUSHION_MS * 1000 + aacFrameUs + HAL_MEDIA_LATENCY_US
+            audioType == "media" -> MUSIC_WIRED_CUSHION_MS * 1000 + HAL_MEDIA_LATENCY_US
+            else -> 0
+        }
         return m
     }
 
@@ -152,8 +174,10 @@ object Info {
             "keepAliveSendStatsAsBody" to false,
             "modes" to modes,
             "audioLatencies" to listOf(
-                latency(100, null), latency(100, "default"), latency(100, "media"), latency(100, "telephony"),
-                latency(100, "speechRecognition"), latency(100, "alert"), latency(101, null), latency(101, "default"), latency(102, "default"),
+                latency(100, null, c.musicRate), latency(100, "default", c.musicRate), latency(100, "media", c.musicRate),
+                latency(100, "telephony", c.musicRate), latency(100, "speechRecognition", c.musicRate), latency(100, "alert", c.musicRate),
+                latency(101, null, c.musicRate), latency(101, "default", c.musicRate),
+                latency(102, null, c.musicRate), latency(102, "default", c.musicRate), latency(102, "media", c.musicRate),
             ),
             // 100 主声道、101 提示音、102 音乐。0xC3FC 是 PCM 8–32 kHz 和 48 kHz 的单双声道，0x4154 是 PCM 单声道，
             // 0x8800 是 PCM 44.1 和 48 kHz 立体声：有线时播报走它，报了低的手机就挑 8 kHz（2026-12-25 台架）。0x70000000 是 Opus，0x800000 / 0x400000 是 48 / 44.1 kHz 的 AAC-LC。通话和语音必须带 Opus，只报 PCM 手机会把所有声音留在自己身上
@@ -201,10 +225,10 @@ object Info {
         return bytes(0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01) + finger + finger + bytes(0xC0)
     }
 
-    /** 媒体键：1 字节，值是序号：1 播放、2 暂停、3 播放暂停、4 下一首、5 上一首、6 是 0x29E。 */
+    /** 媒体键与 Home 键（Consumer Page 0x0C）：1 字节序号：1 播放、2 暂停、3 播放暂停、4 下一首、5 上一首、6 是 0x29E、7 是 0x223（AC Home，切回分屏仪表盘）。 */
     val MEDIA_DESCRIPTOR: ByteArray = bytes(
-        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x06, 0x05, 0x0C,
-        0x0A, 0x00, 0x00, 0x0A, 0xB0, 0x00, 0x0A, 0xB1, 0x00, 0x0A, 0xCD, 0x00, 0x0A, 0xB5, 0x00, 0x0A, 0xB6, 0x00, 0x0A, 0x9E, 0x02,
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x07, 0x05, 0x0C,
+        0x0A, 0x00, 0x00, 0x0A, 0xB0, 0x00, 0x0A, 0xB1, 0x00, 0x0A, 0xCD, 0x00, 0x0A, 0xB5, 0x00, 0x0A, 0xB6, 0x00, 0x0A, 0x9E, 0x02, 0x0A, 0x23, 0x02,
         0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xC0,
     )
 

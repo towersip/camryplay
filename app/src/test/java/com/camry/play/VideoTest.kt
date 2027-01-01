@@ -76,4 +76,45 @@ class VideoTest {
         join()
         assertEquals(1 + Video.TRIES, made.get())
     }
+
+    /** 复用同一个 Surface 对象时，等待与唤醒也要分代。 */
+    @Test
+    fun replacingDeferredSurfaceCancelsOnlyTheOldWait() {
+        Video.make = ::broken
+        Video.nap = {}
+        Video.surface(surface, deferMs = 10_000L)
+        val old = threads().single()
+        Video.surface(surface, deferMs = 10_000L)
+        old.join(2_000L)
+        assertTrue("换窗口要立即取消上一代等待", !old.isAlive)
+        assertEquals(0, made.get())
+        Video.wake()
+        join()
+        assertEquals(Video.TRIES, made.get())
+
+        // 没有首帧回调时也有超时兜底。
+        Video.surface(surface, deferMs = 5L)
+        join()
+        assertEquals(Video.TRIES * 2, made.get())
+    }
+
+    /** 首帧完成或连接开始时立即创建解码器，窗口销毁时取消等待。 */
+    @Test
+    fun deferredDecoderWaitsForWakeAndCancelsCleanlyOnSurfaceDestroyed() {
+        Video.make = ::broken
+        Video.nap = {}
+        Video.surface(surface, deferMs = 5_000L)
+        Thread.sleep(60)
+        assertEquals("错峰期间不应抢占式创建解码器", 0, made.get())
+        Video.surface(null)
+        join()
+        assertEquals("未唤醒前窗口销毁不应再创建解码器", 0, made.get())
+
+        Video.surface(surface, deferMs = 5_000L)
+        Thread.sleep(60)
+        assertEquals(0, made.get())
+        Video.wake()
+        join()
+        assertEquals("唤醒后应立即按正常重试创建解码器", Video.TRIES, made.get())
+    }
 }

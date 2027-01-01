@@ -9,7 +9,6 @@ import android.widget.BaseAdapter
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
-import com.camry.play.BuildConfig
 import com.camry.play.LogRing
 import com.camry.play.Logs
 import com.camry.play.MainActivity
@@ -134,7 +133,7 @@ fun logPage(a: MainActivity): Page {
             list.setSelection(adapter.count - 1)
         })
     }
-    if (BuildConfig.DEBUG_PAGE) {
+    if (Prefs.debugPageEnabled) {
         rightBar.addZ(a.btn("硬件自检", R.drawable.ic_pulse) { a.show(MainActivity.DEBUG_PAGE) }, WRAP, 52)
     }
     return Page(body, if (rightBar.childCount > 0) rightBar else null)

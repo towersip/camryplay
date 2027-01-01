@@ -452,6 +452,9 @@ class SafetyStressTest {
         Audio.data(-1, dummy, 0, 64)
         Audio.data(8, dummy, 0, 64)
         Audio.data(999, dummy, 0, 64)
+        assertEquals(-1L, Audio.sampleTime(-1, 0L))
+        assertEquals(-1L, Audio.sampleTime(0, 0L))
+        assertEquals(-1L, Audio.sampleTime(8, 0L))
         Audio.close(-1)
         Audio.close(99)
         Audio.end()
@@ -773,12 +776,18 @@ class SafetyStressTest {
         badge.layout(0, 0, 64, 64)
         look.layout(0, 0, 24, 24)
         cluster.layout(0, 0, 400, 180)
+        val heroCache = hero.javaClass.getDeclaredField("cache").apply { isAccessible = true }
         for (night in booleanArrayOf(false, true)) {
             Theme.c = if (night) Theme.night else Theme.day
             wp.draw(cv)
             wp.draw(cv)
+            val previous = heroCache.get(hero)
             hero.draw(cv)
+            val rendered = heroCache.get(hero)
+            assertNotNull("车头图绘制后应持有位图", rendered)
+            assertTrue("切换主题时应替换旧位图", rendered !== previous)
             hero.draw(cv)
+            assertTrue("相同主题重复绘制应复用位图", heroCache.get(hero) === rendered)
             badge.draw(cv)
             badge.draw(cv)
             look.draw(cv)
@@ -787,12 +796,6 @@ class SafetyStressTest {
             dockHead.refresh()
             dockHead.refresh()
         }
-        val heroCacheField = com.camry.play.ui.HeroCarView::class.java.getDeclaredField("cache").apply { isAccessible = true }
-        assertTrue("HeroCarView 渲染后应持有离线位图缓存", heroCacheField.get(hero) != null)
-        // 离开窗口时主动释放离线位图引用
-        val detach = android.view.View::class.java.getDeclaredMethod("onDetachedFromWindow").apply { isAccessible = true }
-        detach.invoke(hero)
-        assertTrue("HeroCarView 离屏后应释放离线位图引用", heroCacheField.get(hero) == null)
         bmp.recycle()
 
         Prefs[Prefs.FPS] = 0

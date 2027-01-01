@@ -261,7 +261,10 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
         super.onDetachedFromWindow()
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) = Video.surface(holder.surface)
+    override fun surfaceCreated(holder: SurfaceHolder) = Video.surface(
+        holder.surface,
+        deferMs = if (Session.state == Session.IDLE && !com.camry.play.Startup.isUiReady) 1_200L else 0L,
+    )
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
     override fun surfaceDestroyed(holder: SurfaceHolder) = Video.surface(null)
 

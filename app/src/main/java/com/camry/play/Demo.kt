@@ -35,6 +35,7 @@ object Demo {
             Prefs[Prefs.APPEARANCE] = 0
             Car.night = i.getIntExtra("night", 0) != 0
         }
+        com.camry.play.ui.ArtCache.syncRender = i.hasExtra("demo")
         when (i.getStringExtra("demo")) {
             "idle" -> {
                 Session.end()

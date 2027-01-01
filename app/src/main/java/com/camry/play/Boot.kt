@@ -39,8 +39,10 @@ class Boot : BroadcastReceiver() {
         val app = context.applicationContext
         Wired.check(app)
         val main = Handler(Looper.getMainLooper())
-        // 开关在「调试」页上：不带那一页的安装包里它关不掉，所以不认
-        if (BuildConfig.DEBUG_PAGE && Prefs.on(Prefs.BOOT_ADB)) main.postDelayed({ if (generation == cycle) openAdb() }, ADB_MS)
+        // 等待期间用户可能关闭调试模式、开机 adb 或自启，切换 USB 前再确认一次。
+        if (bootAdbEnabled()) main.postDelayed({
+            if (generation == cycle && bootAdbEnabled()) openAdb()
+        }, ADB_MS)
         var done = false        // 只在主线程上动
         fun go(how: String) {
             if (done || generation != cycle) return
@@ -60,6 +62,8 @@ class Boot : BroadcastReceiver() {
 
         /** 刚上电时车机最忙，热点约 7 秒才起来，出画面约 11 秒（真断电实测）：等这么久再把口子切到 adb，只切一次。 */
         internal const val ADB_MS = 15_000L
+
+        private fun bootAdbEnabled() = Prefs.debugPageEnabled && Prefs.on(Prefs.BOOT_ADB) && Prefs.on(Prefs.AUTO_START)
 
         /** 重启后 USB 口会回到接 U 盘、手机，电脑连不上，所以替用户切过去。有线正用着就不切：切过去手机就断了。 */
         private fun openAdb() {
@@ -178,7 +182,10 @@ class Boot : BroadcastReceiver() {
 
         private fun open(context: Context, why: String) {
             Logs.core(why)
-            context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+            )
         }
 
         /** 让接收器跟着「开机自启」开关走。系统记着这个状态，卸载时一起清掉。 */

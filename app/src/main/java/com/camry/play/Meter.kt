@@ -37,6 +37,7 @@ internal object Meter {
     private val main = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<(String?) -> Unit>()
     private var running = false
+    private var synced = false
     private lateinit var app: Context
     @Volatile private var casting = false
     @Volatile private var testing = false
@@ -50,12 +51,20 @@ internal object Meter {
         if (casting && it === Prefs.PHONE_NAVI) sync {}
     }
 
-    /** app 启动时在主线程调一次。 */
-    fun start(context: Context) {
+    /** app 启动时在主线程调一次。[deferSync] 为真时延后清理上次残留，避免开机瞬间与首帧争抢 I/O。 */
+    fun start(context: Context, deferSync: Boolean = false) {
         app = context.applicationContext
+        synchronized(queue) { synced = false }
         Prefs.unlisten(changed)
         Prefs.listen(changed)
-        sync {}                               // 上次没改回去的
+        if (!deferSync) sync {}                               // 上次没改回去的
+    }
+
+    /** 首页首帧画完后补跑开机残留检查；若投屏或调试此前已触发同步则跳过，避免重复执行。 */
+    fun settleStartup() {
+        if (!::app.isInitialized) return
+        val skip = synchronized(queue) { synced }
+        if (!skip) sync {}
     }
 
     /** 投屏开始、结束。[done] 在主线程上：改完了，曲目该重发或者清掉了。 */
@@ -73,6 +82,7 @@ internal object Meter {
 
     private fun sync(done: (String?) -> Unit) {
         val start = synchronized(queue) {
+            synced = true
             queue.addLast(done)
             if (running) false else {
                 running = true

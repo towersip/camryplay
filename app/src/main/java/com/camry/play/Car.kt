@@ -82,7 +82,14 @@ object Car : HudFeed.Out {
     private const val RESEND_MS = 500L
 
     private val main = Handler(Looper.getMainLooper())
-    private var car: Handler? = null
+    @Volatile private var car: Handler? = null
+    private val pageLock = Any()
+    private val pendingPages = ArrayList<Runnable>()
+    private lateinit var appContext: Context
+    private val initialConnect = Runnable { ensureConnected() }
+    // 下面两项只在主线程上读写，避免连接完成与 onResume 登记回调时互相错过。
+    private var connected = false
+    private var pendingDuck: (() -> Unit)? = null
     private var pioneer: Pioneer? = null
     private var meter = false
     private var meterAsks = false
@@ -188,16 +195,40 @@ object Car : HudFeed.Out {
         }
     }
 
-    /** app 启动时在主线程调一次。 */
-    fun start(context: Context) {
+    /** app 启动时在主线程调一次。[connectDelayMs] 大于 0 时延后加载先锋类库，避免开机首帧抢 CPU 和闪存。 */
+    fun start(context: Context, connectDelayMs: Long = 0L) {
         if (car != null) return
         val app = context.applicationContext
+        appContext = app
         flow = Runnable { Boot.flow(app) }
         val t = HandlerThread("car")
         t.start()
         val h = Handler(t.looper)
-        car = h
-        h.post { connect(app, t.looper) }
+        val queued = synchronized(pageLock) {
+            car = h
+            if (pendingPages.isEmpty()) null else ArrayList(pendingPages).also { pendingPages.clear() }
+        }
+        if (queued != null) for (task in queued) h.post(task)
+        h.postDelayed(initialConnect, connectDelayMs)
+    }
+
+    /** 首页首帧画完或收到车辆侧实时请求后立刻启动先锋类库连接，不再等待错峰延迟。 */
+    fun connectNow() {
+        car?.post(initialConnect)
+    }
+
+    /** 只在车机线程上调，实时请求与延时任务共用一次初始化。 */
+    private fun ensureConnected() {
+        if (pioneer != null) return
+        val h = car ?: return
+        h.removeCallbacks(initialConnect)
+        connect(appContext, h.looper)
+        main.post {
+            connected = true
+            val duckCb = pendingDuck
+            pendingDuck = null
+            if (duckCb != null) readDuck(duckCb)
+        }
     }
 
     /** 调试页点「重新检测」：上次加载时把进程弄死、因此被跳过的类库，再试一次。 */
@@ -205,6 +236,7 @@ object Car : HudFeed.Out {
         val h = car ?: return
         val app = context.applicationContext
         h.post {
+            ensureConnected()
             val g = guard ?: return@post
             if (g.all.isEmpty()) return@post
             g.edit().clear().commit()
@@ -291,9 +323,23 @@ object Car : HudFeed.Out {
         return state
     }
 
+    /** 页面管理只借用车机线程，不需要加载先锋类库；若车机线程尚未启动则暂存并在启动后补发。 */
+    internal fun postPage(task: Runnable) {
+        val h = synchronized(pageLock) {
+            car ?: run {
+                pendingPages.add(task)
+                return
+            }
+        }
+        h.post(task)
+    }
+
     /** 在车机线程上做一件和音源有关的事。音源类库用不了时给 null。 */
     internal fun onSource(delay: Long = 0, what: (Pioneer?) -> Unit) {
-        car?.postDelayed({ what(pioneer?.takeIf { it.hasSource() }) }, delay)
+        car?.postDelayed({
+            ensureConnected()
+            what(pioneer?.takeIf { it.hasSource() })
+        }, delay)
     }
 
     /** 车速那一行的说明：适配层给的优先，其次车速脉冲。 */
@@ -350,6 +396,7 @@ object Car : HudFeed.Out {
         val h = car ?: return
         h.post {
             if (on == following) return@post
+            if (on) ensureConnected()
             if (on) follow() else unfollow()
         }
     }
@@ -416,20 +463,32 @@ object Car : HudFeed.Out {
     private var syncingDuck = false
 
     /** 让「播报降音」开关跟车机的「导航混音」一致，变了才叫 [changed]。都在主线程上。 */
-    fun readDuck(changed: () -> Unit) = onCar(null) { p ->
-        val now = p.duck()
-        main.post {
-            if ((now == 0 || now == 1) && Prefs[Prefs.DUCK] != now) {
-                syncingDuck = true
-                try {
-                    Prefs[Prefs.DUCK] = now
-                } finally {
-                    syncingDuck = false
-                }
-                changed()
-            }
+    fun readDuck(changed: () -> Unit) {
+        if (car == null) return
+        if (!connected) {
+            pendingDuck = changed
+            return
         }
-        null
+        onCar(null) { p ->
+            val now = p.duck()
+            main.post {
+                if ((now == 0 || now == 1) && Prefs[Prefs.DUCK] != now) {
+                    syncingDuck = true
+                    try {
+                        Prefs[Prefs.DUCK] = now
+                    } finally {
+                        syncingDuck = false
+                    }
+                    changed()
+                }
+            }
+            null
+        }
+    }
+
+    /** 界面销毁时清掉尚未触发的导航混音同步回调，避免持有已销毁的 Activity。只在主线程上。 */
+    fun clearDuck() {
+        pendingDuck = null
     }
 
     /** 开关动了，改车机的「导航混音」。没改成就照实际情况拨回去，叫 [failed]。 */
@@ -452,6 +511,7 @@ object Car : HudFeed.Out {
             return
         }
         h.post {
+            ensureConnected()
             val p = pioneer
             val problem = if (p == null || !meter) meterState.substring(1) else try {
                 what(p)

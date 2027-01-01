@@ -15,6 +15,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 切音源、要焦点、要麦克风的次序，对着假的先锋类库跑。用一个别的测试都不用的系统版本，[Car] 和 [Route] 是它独占的。
@@ -55,7 +56,16 @@ class RouteTest {
 
     @Test
     fun sourceFocusAndMicrophone() {
-        settle("接上音源类库") { Car.sourceState == "+已接上" }
+        // 冷启动尚未绘制首页，页面管理不能抢跑，第一条音源请求也不能因为延时加载拿到 null。
+        val pageState = AtomicReference<String>()
+        Car.postPage { pageState.set(Car.sourceState) }
+        settle("页面管理") { pageState.get() != null }
+        assertEquals("?未接入", pageState.get())
+        val ready = AtomicReference<Boolean>()
+        Car.onSource { ready.set(it != null) }
+        settle("首条音源请求") { ready.get() != null }
+        assertEquals(true, ready.get())
+        assertEquals("+已接上", Car.sourceState)
         val stock = "com.tencent.wecarspeech"
 
         // 收音机响着，来一句导航：不切音源，只要播报的焦点

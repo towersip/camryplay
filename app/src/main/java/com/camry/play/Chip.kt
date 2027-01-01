@@ -7,6 +7,8 @@ import android.system.Os
 import com.camry.play.carplay.I2c
 import com.camry.play.carplay.Identity
 import com.camry.play.carplay.Mfi
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 车机自带的苹果鉴权芯片。整个 app 共用这一个。
@@ -24,14 +26,22 @@ internal object Chip {
     private const val ALLOW = "chmod 666 /dev/i2c-1"
     private const val CACHE_PREF = "mfi_cache"
     private lateinit var app: Context
+    private val startGate = CountDownLatch(1)
 
     /**
      * app 启动时在主线程调一次。不等投屏准备好，自己先热起来：刚上电时要 1 秒，插着 iPhone 的话鉴权会来得比它早，
      * 要等它（2026-12-27 实车，晚了 0.6 秒）。
+     * 命中本地证书缓存后（0xAA00 已可 0ms 应答），可短暂错峰 [deferIfCachedMs]，避开开机首秒 Root 通道拥堵；
+     * 一旦首帧画完或开始连接，通过 [wake] 立即唤醒。
      */
-    fun start(context: Context) {
+    fun start(context: Context, deferIfCachedMs: Long = 0L) {
         app = context.applicationContext
-        Thread({ warm() }, "chip").apply { isDaemon = true }.start()
+        Thread({ warm(deferIfCachedMs) }, "chip").apply { isDaemon = true }.start()
+    }
+
+    /** 提前唤醒正在错峰等待的芯片探测（首页首帧画完或连接开始时调用）。 */
+    fun wake() {
+        startGate.countDown()
     }
 
     private fun loadCache(): Boolean {
@@ -53,10 +63,18 @@ internal object Chip {
     }
 
     /** 打开节点，把证书先读出来留着，连接的时候就不用等。 */
-    private fun warm() {
+    private fun warm(deferIfCachedMs: Long) {
         try {
-            val t = SystemClock.uptimeMillis()
             val cached = loadCache()
+            // 上次异常退出留下的节点权限要立即还原，不能跟着缓存命中一起延后。
+            if (cached && deferIfCachedMs > 0L && !Wired.busy && Undo.of(app).noted(Undo.I2C) < 0) {
+                try {
+                    startGate.await(deferIfCachedMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    // 提前结束等待，继续探测。
+                }
+            }
+            val t = SystemClock.uptimeMillis()
             val cert: ByteArray?
             val problem = open() ?: if (!mfi.probe()) "芯片没有应答" else {
                 cert = mfi.certificate()
