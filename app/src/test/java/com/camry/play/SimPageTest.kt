@@ -39,7 +39,7 @@ class SimPageTest {
     @Before
     fun setUp() {
         Prefs.init(RuntimeEnvironment.getApplication())
-        Stock.root = { ran.add(it); sh(it) }
+        Stock.root = { cmd -> sh(cmd).also { ran.add(cmd) } }
         // 假的防火墙：规则一行一条记在文件里
         for (t in TABLES) File(dir.root, t).apply {
             writeText("#!/bin/sh\nf=\$0.rules; shift; op=\$1; shift; touch \$f\ncase \$op in\n-C) grep -qxF -- \"\$*\" \$f;;\n-I) echo \"\$*\" >>\$f;;\n" +
@@ -55,10 +55,9 @@ class SimPageTest {
     }
 
     private fun sh(cmd: String): String? {
-        val here = cmd.replace(Regex("/data/data/jp\\.pioneer\\.ceam\\.sysview/shared_prefs/KingCardStatus\\.xml"), file.path).replace("chown system:system", "chown ${System.getProperty("user.name")}")
-        val p = ProcessBuilder("sh", "-c", here).redirectErrorStream(true)
-        p.environment()["PATH"] = dir.root.path + ":" + System.getenv("PATH")
-        return if (p.start().waitFor() == 0) null else "命令没有成功"
+        val here = cmd.replace("/data/data/jp.pioneer.ceam.sysview/shared_prefs/KingCardStatus.xml", file.name)
+            .replace("chown system:system", "chown \"$(id -u)\"")
+        return if (runTestShell(dir.root, "export PATH=.:/usr/bin:/bin; $here") == 0) null else "命令没有成功"
     }
 
     /** 两张表里各有几条规则。 */
@@ -98,9 +97,9 @@ class SimPageTest {
         turn(true)                              // 没有文件时自己建
         assertEquals(ours, file.readText())
         file.writeText(stock(2))                // 车机联网问到没激活，改了回去：启动时再存一遍
+        ran.clear()
         SimPage.start()
-        val until = System.currentTimeMillis() + 5000
-        while (file.readText() != ours && System.currentTimeMillis() < until) Thread.sleep(10)
+        assertEquals(SimPage.HIDE, ran.poll(5, TimeUnit.SECONDS))
         assertEquals(ours, file.readText())
     }
 

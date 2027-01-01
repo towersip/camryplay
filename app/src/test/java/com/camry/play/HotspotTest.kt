@@ -94,21 +94,20 @@ class HotspotTest {
     @Test
     fun firewallIsLaidBesideTheStart() {
         val run = tmp.newFolder()
-        val bin = tmp.newFolder()
+        val bin = File(run, "bin").apply { mkdir() }
         val did = File(run, "did")
         val boot = File(run, "boot").apply { writeText("7682da31-520e-43e3-ba2d-73b63aac1b0e\n") }
         val uptime = File(run, "uptime").apply { writeText("35.42 60.10\n") }
         fun tool(name: String, body: String) = File(bin, name).apply { writeText("#!/bin/sh\n$body\n") }.setExecutable(true)
-        for (n in listOf("iptables", "ip6tables", "ifconfig", "ndc")) tool(n, "echo $n \"$@\" >> '$did'")
+        for (n in listOf("iptables", "ip6tables", "ifconfig", "ndc")) tool(n, "echo $n \"$@\" >> did")
         for (n in listOf("chown", "pgrep", "kill")) tool(n, "exit 0")
         fun sh(script: String): Int {
-            val s = script.replace(Regex("cd /data\\S+"), "cd '$run'").replace("/proc/sys/kernel/random/boot_id", boot.path)
-                .replace("/proc/uptime", uptime.path).replace(Regex("kill \\$\\([^)]*\\)"), ":").replace(Hotspot.RESUME, ":")
-            val b = ProcessBuilder("sh", "-c", s)
-            b.environment()["PATH"] = "$bin:/usr/bin:/bin"
-            return b.start().waitFor()
+            // 临时目录可能包含空格、盘符和反斜杠，不直接拼进 shell 脚本。
+            val s = script.replace(Regex("cd /data\\S+"), "cd .").replace("/proc/sys/kernel/random/boot_id", boot.name)
+                .replace("/proc/uptime", uptime.name).replace(Regex("kill \\$\\([^)]*\\)"), ":").replace(Hotspot.RESUME, ":")
+            return runTestShell(run, "export PATH=./bin:/usr/bin:/bin; $s")
         }
-        fun slowly(end: String) = tool("ip6tables", "sleep 0.5; echo ip6tables \"$@\" >> '$did'; $end")
+        fun slowly(end: String) = tool("ip6tables", "sleep 0.5; echo ip6tables \"$@\" >> did; $end")
         fun lines() = did.readLines()
         File(run, "hostapd.conf").writeText("ssid=x\n")
 
@@ -214,10 +213,10 @@ class HotspotTest {
         val dir = tmp.newFolder()
         val now = "7682da31-520e-43e3-ba2d-73b63aac1b0e"
         val boot = File(dir, "boot").apply { writeText("$now\n") }
-        val script = Hotspot.WAIT.replace(Regex("^cd \\S+"), "cd $dir").replace("/proc/sys/kernel/random/boot_id", boot.path).replace("-lt 40", "-lt 1")
+        val script = Hotspot.WAIT.replace(Regex("^cd \\S+"), "cd .").replace("/proc/sys/kernel/random/boot_id", boot.name).replace("-lt 40", "-lt 1")
         fun kept(mark: String): Boolean {
             val f = File(dir, "session").apply { writeText(mark) }
-            assertEquals(0, ProcessBuilder("sh", "-c", script).start().waitFor())
+            assertEquals(0, runTestShell(dir, script))
             return f.exists()
         }
         assertFalse("上次上电的", kept("11111111-2222-3333-4444-555555555555\n"))

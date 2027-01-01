@@ -218,10 +218,15 @@ object Logs {
         }
     }
 
+    private val sessionLogFiles = HashSet<String>()
+
     private fun open(dir: File, day: String): FileOutputStream {
         dir.mkdirs()
+        val fileName = "$day.log"
+        sessionLogFiles.add(fileName)
         val old = System.currentTimeMillis() - 3 * 86400000L
-        dir.listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
-        return FileOutputStream(File(dir, "$day.log"), true)
+        // 本次进程写过的日志（如上电初期时钟未对准写的 1970 年开机日志）不在当次运行中被顺手删掉
+        dir.listFiles()?.forEach { if (it.name !in sessionLogFiles && it.lastModified() < old) it.delete() }
+        return FileOutputStream(File(dir, fileName), true)
     }
 }

@@ -183,6 +183,7 @@ internal object Wired {
     private var activeServer: LocalServerSocket? = null
     @Volatile
     private var activeHolder: LocalSocket? = null
+    @Volatile
     private var address = ""
 
     /**
@@ -425,8 +426,11 @@ internal object Wired {
                             left(there)
                         }
                         'N' -> {
-                            address = String(b).substringAfter(' ')
-                            h.post { ready = false }        // 换了一块新网卡
+                            val addr = String(b).substringAfter(' ')
+                            h.post {
+                                address = addr
+                                ready = false        // 换了一块新网卡
+                            }
                         }
                         'R' -> h.post {
                             ready = true

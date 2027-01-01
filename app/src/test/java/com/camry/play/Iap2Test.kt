@@ -782,4 +782,37 @@ class Iap2Test {
         ghost.regs[0x00] = byteArrayOf(0xFF.toByte())
         assertFalse(Mfi(ghost) { }.probe())
     }
+
+    @Test
+    fun chipSeedServesCertWithZeroBusIoAndPrefersCachedAddress() {
+        val bus = Bus(0x11)
+        bus.regs[0x00] = byteArrayOf(0x07)
+        bus.regs[0x02] = byteArrayOf(0x03)
+        val liveCert = ByteArray(160) { (it + 11).toByte() }
+        bus.regs[0x30] = hex("00 A0")
+        bus.regs[0x31] = liveCert.copyOfRange(0, 128)
+        bus.regs[0x32] = liveCert.copyOfRange(128, 160)
+
+        val chip = Mfi(bus) { bus.slept += it }
+        val seededCert = ByteArray(160) { (it + 11).toByte() }
+        chip.seed(0x11, 3, seededCert)
+
+        // 冷启动直接命中预热证书：0 次 I2C 通信，0ms 休眠
+        assertArrayEquals(seededCert, chip.certificate())
+        assertTrue(bus.log.isEmpty())
+        assertEquals(0L, bus.slept)
+
+        // probe() 优先探测缓存地址 0x11 且协议一致时保留证书
+        assertTrue(chip.probe())
+        assertEquals(0x11, chip.address)
+        assertEquals(3, chip.protocol)
+        val logCountAfterProbe = bus.log.size
+        assertArrayEquals(seededCert, chip.certificate())
+        assertEquals(logCountAfterProbe, bus.log.size)
+
+        // clearCache() 强制从芯片重读（用于硬件自检）
+        chip.clearCache()
+        assertArrayEquals(liveCert, chip.certificate())
+        assertTrue(bus.log.size > logCountAfterProbe)
+    }
 }

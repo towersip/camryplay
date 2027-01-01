@@ -103,7 +103,7 @@ class AirPlay(
 
     /** 手机每次连上都要重新配对。车机这头有一半的大数运算和手机无关，趁手机还没来先算好，手机来了直接用。 */
     fun prepare() {
-        if (ready.get() == null) ready.set(Srp(random(16), random(32)))
+        if (ready.get() == null) ready.compareAndSet(null, Srp(random(16), random(32)))
     }
 
     /** 开始监听。[port] 给 0 由系统挑。返回实际的端口。 */
@@ -424,8 +424,12 @@ class AirPlay(
                         host.log("手机要求结束会话")
                     } else {
                         for (x in streams) {
-                            val type = ((x as? Map<*, *>)?.get("type") as? Long)?.toInt() ?: continue
-                            synchronized(audio) { for (a in audio) if (a != null && a.type == type) a.close() }
+                            val request = x as? Map<*, *> ?: continue
+                            synchronized(audio) {
+                                for (a in audio) {
+                                    if (a != null && matchesAudioStream(request, a.type, a.audioType, a.conn)) a.close()
+                                }
+                            }
                         }
                     }
                 }
@@ -518,6 +522,8 @@ class AirPlay(
             if (ended) {
                 f.closeWrite()
                 box.close()
+                f.closeRead()
+                return
             }
             thread("airplay-send") { sendLoop(box, f, o) }
             command("setNightMode", mapOf("nightMode" to night))
@@ -734,7 +740,10 @@ class AirPlay(
          * 麦克风反过来用同样的格式发到手机给的端口。
          */
         private inner class AudioStream(val id: Int, val type: Int, val audioType: String, val conn: Long, val clock: Int, micPort: Int) {
+            private val music = Info.isMusic(type, audioType)
             val data = DatagramSocket().apply {
+                // 热点短暂停顿后可能一次涌入多包，给接收线程留出解码、写音轨的时间。
+                if (music) quiet { if (receiveBufferSize < 262144) receiveBufferSize = 262144 }
                 // 无线热点开启了 WMM QoS：通话和语音包标为 DSCP EF (0xB8) 进最高优先级 AC_VO 语音队列，避免被视频大包排队拖慢
                 if (audioType == "telephony" || audioType == "speechRecognition") {
                     quiet { trafficClass = 0xB8 }
@@ -742,7 +751,12 @@ class AirPlay(
             }
 
             /** 控制端口只是开着：手机往这里发的东西不用看，我们也不发。 */
-            val control = DatagramSocket()
+            val control = try {
+                DatagramSocket()
+            } catch (e: Exception) {
+                quiet { data.close() }
+                throw e
+            }
             val input = micPort > 0
 
             /** 第一包到的时刻（纳秒）和它的时间戳，回播放进度用。 */
@@ -767,42 +781,50 @@ class AirPlay(
                     synchronized(audio) { if (audio[id] === this) audio[id] = null }
                     return
                 }
-                val buf = ByteArray(2048)
+                val buf = ByteArray(AudioPackets.PACKET_BYTES)
                 val packet = DatagramPacket(buf, buf.size)
                 val nonce = ByteArray(12)
                 val aad = ByteArray(8)
-                var last = -1
+                val packets = AudioPackets(music) { bytes, length ->
+                    if (!ended && !data.isClosed && session === this@Session) host.onAudio(id, bytes, 12, length)
+                }
+                var timeout = 0
                 try {
-                    while (true) {
+                    while (!ended && !data.isClosed) {
+                        val wait = packets.timeout(System.nanoTime() / 1_000_000L)
+                        if (timeout != wait) {
+                            data.soTimeout = wait
+                            timeout = wait
+                        }
                         packet.setData(buf, 0, buf.size)
-                        data.receive(packet)
+                        try {
+                            data.receive(packet)
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        }
                         val n = packet.length
                         if (n < 12 + Crypto.TAG + 8 || packet.address != peer) continue
-                        // 迟到的、重复的包不要：放出来就是把前面的声音又放一遍。序号差得很远是手机重新开始数了
-                        val sequence = (buf[2].toInt() and 0xff shl 8) or (buf[3].toInt() and 0xff)
-                        if (last >= 0) {
-                            val ahead = (sequence - last).toShort().toInt()
-                            if (ahead <= 0 && ahead > -1000) continue
-                        }
                         System.arraycopy(buf, n - 8, nonce, 4, 8)
                         System.arraycopy(buf, 4, aad, 0, 8)
                         val m = Crypto.open(ctx, nonce, aad, 0, 8, buf, 12, n - 20)
-                        if (m < 0) continue
-                        last = sequence
+                        if (m <= 0) continue
                         if (firstAt == 0L) {
                             firstTime = (buf[4].toLong() and 0xff shl 24) or (buf[5].toLong() and 0xff shl 16) or (buf[6].toLong() and 0xff shl 8) or (buf[7].toLong() and 0xff)
                             firstAt = System.nanoTime()
                         }
-                        host.onAudio(id, buf, 12, m)
+                        packets.offer(buf, m, System.nanoTime() / 1_000_000L)
                     }
                 } catch (e: Exception) {
-                    // 这一路被关了或出现异常
+                    if (!ended && !data.isClosed) host.log("音频接收中断（$type $audioType）：$e")
                 } finally {
                     Crypto.aeadFree(ctx)
                     close()
                     // 若已被新会话接管，旧会话的 Audio.end() 已清理完槽位，不能再按 id 误关新会话的新音轨
                     if (session === this@Session) host.onAudioClose(id)
                     synchronized(audio) { if (audio[id] === this) audio[id] = null }
+                    if (packets.recovered > 0 || packets.missed > 0) {
+                        host.log("音频（$type $audioType）重排恢复 ${packets.recovered} 包，缺 ${packets.missed} 包")
+                    }
                 }
             }
 
@@ -927,6 +949,7 @@ class AirPlay(
         /** iAP2 隧道（手机 → 车机这个方向）：加密帧里是一个个带 32 字节头的包，命令是 comm 的才是 iAP2 数据。 */
         private fun serveTunnel(listener: ServerSocket, salt: String) {
             val c = acceptPeer(listener)
+            c.tcpNoDelay = true
             val f = Frames(shared!!, salt, "DataStream-Output-Encryption-Key", null)
             host.onTunnelOpen()
             try {

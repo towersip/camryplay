@@ -65,9 +65,11 @@ class Playout(
             level = target.toFloat()
             return 0
         }
-        if (underruns != seenUnderruns || (now == 0 && head > 0)) {
+        val reported = underruns != seenUnderruns
+        seenUnderruns = underruns
+        // 系统计数可能在补完之后才更新，缓冲已经足够时不能重复记断声或返回负数。
+        if ((reported && now < target) || (now == 0 && head > 0)) {
             // 断过了：把垫底补回来，速率回到原速，重新量
-            seenUnderruns = underruns
             gaps++
             level = target.toFloat()
             steps = 0

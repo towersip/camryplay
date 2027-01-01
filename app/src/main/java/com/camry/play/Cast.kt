@@ -18,6 +18,7 @@ import com.camry.play.carplay.Info
 import com.camry.play.carplay.Opus
 import com.camry.play.carplay.PairStore
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.SecureRandom
@@ -44,7 +45,15 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     private val rng = SecureRandom()
     private lateinit var app: Context
     private lateinit var pairs: SharedPreferences
-    private var icon: ByteArray? = null
+    // 手机最早在 /info 才需要图标。后台预热和 /info 共用同一份结果，界面线程不等它。
+    private val icon = lazy {
+        try {
+            cachedIcon(File(app.cacheDir, "carplay-icon"), BuildConfig.VERSION_CODE, ::renderIcon)
+        } catch (e: Exception) {
+            Logs.warn("车机图标加载失败：$e")
+            null
+        }
+    }
 
     @Volatile
     private var air: AirPlay? = null
@@ -129,14 +138,13 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             Logs.warn("投屏起不来：生成不了设备身份")
             return
         }
-        identity = id
-        Bluetooth.proceed()
-        Wired.proceed()
-        // Opus 用不了不影响别的：只是通话和 Siri 的声音会留在手机上
+        // AAC 不影响 /info 能力位，不挡端口启动。Opus 在当前后台线程上加载即可。
+        Thread({
+            // 用不了不影响别的：音乐改走系统的解码器，只是多占处理器
+            Aac.load(app.filesDir)?.let { Logs.warn("自带的 AAC 解码库用不了：$it") }
+        }, "cast-aac").apply { isDaemon = true }.start()
+
         Opus.load(app.filesDir)?.let { Logs.warn("Opus 用不了：$it") }
-        // 用不了不影响别的：音乐改走系统的解码器，只是多占处理器
-        Aac.load(app.filesDir)?.let { Logs.warn("自带的 AAC 解码库用不了：$it") }
-        icon = renderIcon()
         val a = AirPlay(info(), id, this, Chip.mfi, ::random, this)
         try {
             a.start(PORT)
@@ -145,8 +153,22 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             return
         }
         serve(a)
+        identity = id
+        Startup.mark("投屏端口就绪")
+        // 已配对手机连接只走 X25519 /pair-verify，不碰 3072 位 SRP；仅在无配对记录时立刻后台低优先级预热，
+        // 已有配对记录时延后 25 秒再低优先级预热，避免开机/重连黄金窗口双核被 BigInteger.modPow 打满
+        val hasPairs = try { pairs.all.isNotEmpty() } catch (_: Exception) { false }
+        val startSrp = {
+            Thread({ a.prepare() }, "cast-srp").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }.start()
+        }
+        if (hasPairs) main.postDelayed({ if (air === a) startSrp() }, 25_000L) else startSrp()
+        Bluetooth.proceed()
+        Wired.proceed()
         Logs.core("投屏已就绪，端口 $PORT，设备号 ${id.deviceId}，车型 ${Car.model}")
-        a.prepare()
+        icon.value
     }
 
     /** 投屏服务好了：交给界面用，把先前记着的昼夜补给它。 */
@@ -159,20 +181,23 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     private fun info() = Info.Config(
         Link.CAR_NAME, "Camry", "Toyota", bluetooth, Video.WIDTH, Video.HEIGHT,
-        WIDTH_MM[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)], if (Prefs.on(Prefs.FPS)) 60 else 30, icon, "Toyota", Opus.ready, Audio.outputRate(),
+        WIDTH_MM[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)], if (Prefs.on(Prefs.FPS)) 60 else 30, null, "Toyota", Opus.ready, Audio.outputRate(),
         dockBottom = Prefs.on(Prefs.DOCK),
+        deferredIcon = icon,
     )
 
     /** CarPlay 主屏上回车机的那个图标：把矢量画的标志画成 192 像素的 PNG。 */
     private fun renderIcon(): ByteArray? {
         val d = app.getDrawable(R.drawable.ic_toyota) ?: return null
         val bmp = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
-        d.setBounds(0, 0, 192, 192)
-        d.draw(Canvas(bmp))
-        val out = ByteArrayOutputStream(8192)
-        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-        bmp.recycle()
-        return out.toByteArray()
+        try {
+            d.setBounds(0, 0, 192, 192)
+            d.draw(Canvas(bmp))
+            val out = ByteArrayOutputStream(8192)
+            return if (bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) out.toByteArray() else null
+        } finally {
+            bmp.recycle()
+        }
     }
 
     /** iAP2 会话要用的那一套参数。投屏还没准备好时是 null。 */
@@ -598,6 +623,7 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
                 main.postDelayed(darken, DARKEN_MS)
             }
             if (shown) onShow?.run()
+            else if (Boot.booting() && Prefs.on(Prefs.AUTO_START)) showCarPlayScreen()
         }
     }
 }

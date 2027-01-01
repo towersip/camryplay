@@ -19,14 +19,39 @@ internal object Root {
     private const val SYSTEM_CALL = 14
     private const val DIAG = "jp.pioneer.ceam.widget.Diag.IDiagProxy"
 
-    /** 执行一条命令。返回 null 是执行了而且退出码是 0，否则是原因。 */
-    fun run(cmd: String): String? {
-        val service = try {
-            Class.forName("android.os.ServiceManager").getMethod("checkService", String::class.java).invoke(null, SERVICE) as? IBinder
-        } catch (e: Exception) {
+    private val checkServiceMethod by lazy {
+        try {
+            Class.forName("android.os.ServiceManager").getMethod("checkService", String::class.java)
+        } catch (_: Exception) {
             null
         }
-        return if (service == null) "找不到原厂服务" else run(service, cmd)
+    }
+
+    @Volatile
+    private var cachedService: IBinder? = null
+
+    private fun lookupService(): IBinder? {
+        val cur = cachedService
+        if (cur != null && cur.isBinderAlive) return cur
+        val fresh = try {
+            checkServiceMethod?.invoke(null, SERVICE) as? IBinder
+        } catch (_: Exception) {
+            null
+        }
+        cachedService = fresh
+        return fresh
+    }
+
+    /** 执行一条命令。返回 null 是执行了而且退出码是 0，否则是原因。 */
+    fun run(cmd: String): String? {
+        val service = lookupService() ?: return "找不到原厂服务"
+        val res = run(service, cmd)
+        if (res == "原厂服务断了") {
+            cachedService = null
+            val retry = lookupService() ?: return res
+            return run(retry, cmd)
+        }
+        return res
     }
 
     /**

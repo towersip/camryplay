@@ -19,7 +19,11 @@ abstract class NativeBin @Inject constructor(private val exec: ExecOperations) :
 
     @TaskAction
     fun build() {
-        val targets = mapOf("armeabi-v7a" to "armv7a-linux-androideabi23", "arm64-v8a" to "aarch64-linux-android23")
+        val targets = mapOf(
+            "armeabi-v7a" to "armv7a-linux-androideabi23",
+            "arm64-v8a" to "aarch64-linux-android23",
+            "x86_64" to "x86_64-linux-android23",
+        )
         for ((abi, target) in targets) {
             val dir = out.get().dir(abi).asFile
             dir.mkdirs()
@@ -85,8 +89,8 @@ android {
         // 最低版本就是车机的版本：只为这一台车机写。
         minSdk = 25
         targetSdk = 22
-        versionCode = 59
-        versionName = "0.2.21"
+        versionCode = 60
+        versionName = "0.2.22"
         ndk { abiFilters += "armeabi-v7a" }
         // 「调试」页列不列在左边：默认列，打包时加 -PdebugPage=false 就不列。发版的流程加了它。
         buildConfigField("boolean", "DEBUG_PAGE", (findProperty("debugPage") != "false").toString())
@@ -105,8 +109,8 @@ android {
     }
     buildTypes {
         debug {
-            // 只为了能装进电脑上的 64 位模拟器看界面。
-            ndk { abiFilters += "arm64-v8a" }
+            // 只为了能装进电脑上的 64 位模拟器（ARM64 / x86_64）看界面。
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         }
         release {
             isMinifyEnabled = true

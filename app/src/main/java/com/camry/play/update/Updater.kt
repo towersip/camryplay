@@ -86,11 +86,8 @@ object Updater {
     fun start(context: Context) {
         if (!started.compareAndSet(false, true)) return
         val app = context.applicationContext
-        available = UpdateStore.loadAvailable(app)
-        if (available != null && stage == UpdateStage.IDLE) {
-            release = available
-            stage = UpdateStage.AVAILABLE
-        }
+        // 首次读更新偏好可能要等磁盘。先让主线程处理启动广播，不阻塞自启和首帧。
+        restoreAvailable(app)
         // 启动 60 秒后清理历史下载残留，不抢占开机/CarPlay 首连资源（参考 DiPlay UpdateMaintenance）
         main.postDelayed({
             Thread({ runCatching { UpdateDownloadCache.cleanupAtStartup(app) } }, "update-clean").apply {
@@ -100,6 +97,35 @@ object Updater {
         }, 60_000L)
         // 启动 90 秒后执行一次 24 小时节流的静默检查
         main.postDelayed({ maybeAutoCheck(app) }, 90_000L)
+    }
+
+    internal fun restoreAvailable(app: Context): Thread {
+        val gen = generation.get()
+        return Thread({
+            val cached = try {
+                if (!UpdateStore.hasAvailable(app)) return@Thread
+                UpdateStore.loadAvailable(app, clearInvalid = false)
+            } catch (e: RuntimeException) {
+                Logs.warn("读取更新缓存失败：${e.message}")
+                return@Thread
+            }
+            main.post {
+                // 冷启动期间用户可能已经切换渠道、手动检查或上传了本地安装包。
+                if (gen != generation.get() || stage != UpdateStage.IDLE) return@post
+                if (cached == null) {
+                    UpdateStore.clearAvailable(app)
+                    return@post
+                }
+                available = cached
+                release = cached
+                stage = UpdateStage.AVAILABLE
+                notifyChanged()
+            }
+        }, "update-cache").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
+        }
     }
 
     internal fun maybeAutoCheck(app: Context) {
@@ -128,11 +154,12 @@ object Updater {
             notifyChanged()
         }
         Thread({
-            val channel = UpdateStore.channel(app)
-            val custom = UpdateStore.customSource(app)
-            val clientId = UpdateStore.clientId(app)
-            val opener = connectionFactory?.invoke(app) ?: InternetNetworkSelector.connectionOpener(app)
+            lateinit var channel: UpdateChannel
             val outcome = runCatching {
+                channel = UpdateStore.channel(app)
+                val custom = UpdateStore.customSource(app)
+                val clientId = UpdateStore.clientId(app)
+                val opener = connectionFactory?.invoke(app) ?: InternetNetworkSelector.connectionOpener(app)
                 val ep = UpdateClient.resolveEndpoint(custom, channel, clientId)
                 val body = try {
                     UpdateClient.fetchText(ep.url, "application/json", opener)
@@ -194,7 +221,7 @@ object Updater {
                                 UpdateStore.clearAvailable(app)
                                 val ver = res.latestVersion ?: BuildConfig.VERSION_NAME
                                 UpdateStore.recordCheck(app, "已是最新 ($ver)")
-                                if (!silent) {
+                                if (!silent || stage == UpdateStage.AVAILABLE) {
                                     stage = UpdateStage.IDLE
                                     message = "当前已是最新版本（${BuildConfig.VERSION_NAME}）"
                                 }
@@ -204,7 +231,7 @@ object Updater {
                                 release = null
                                 UpdateStore.clearAvailable(app)
                                 UpdateStore.recordCheck(app, "${channel.label}暂无可用版本")
-                                if (!silent) {
+                                if (!silent || stage == UpdateStage.AVAILABLE) {
                                     stage = UpdateStage.IDLE
                                     message = "当前渠道（${channel.label}）暂无发布版本"
                                 }
@@ -229,7 +256,7 @@ object Updater {
 
     fun download(context: Context) {
         val target = release ?: available ?: return
-        if (stage == UpdateStage.DOWNLOADING || stage == UpdateStage.VERIFYING) return
+        if (stage == UpdateStage.DOWNLOADING || stage == UpdateStage.VERIFYING || stage == UpdateStage.INSTALLING) return
         val app = context.applicationContext
         val gen = generation.incrementAndGet()
         val cancel = AtomicBoolean(false)
@@ -243,9 +270,8 @@ object Updater {
         notifyChanged()
 
         Thread({
-            val dir = UpdateDownloadCache.begin(app)
-            val opener = connectionFactory?.invoke(app) ?: InternetNetworkSelector.connectionOpener(app)
             val outcome = runCatching {
+                val opener = connectionFactory?.invoke(app) ?: InternetNetworkSelector.connectionOpener(app)
                 var expectedSha = target.sha256
                 if (expectedSha.isNullOrBlank() && !target.checksumsUrl.isNullOrBlank()) {
                     val sumsText = UpdateClient.fetchTextWithFallback(
@@ -257,43 +283,50 @@ object Updater {
                     val map = UpdateChecksums.parse(sumsText)
                     expectedSha = map[target.apkName] ?: throw IOException("校验清单里找不到 ${target.apkName}")
                 }
-                val apkFile = File(dir, target.apkName)
-                var lastPct = -1
-                var lastNotifyMs = 0L
-                UpdateClient.downloadWithFallback(
-                    target.apkUrl,
-                    target.fallbackApkUrl,
-                    apkFile,
-                    cancel,
-                    opener,
-                    activeConn,
-                ) { written, total ->
-                    val pct = if (total != null && total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else -1
-                    val now = System.currentTimeMillis()
-                    if (pct != lastPct || now - lastNotifyMs >= 250L) {
-                        lastPct = pct
-                        lastNotifyMs = now
-                        postIfCurrent(gen) {
-                            downloadedBytes = written
-                            if (total != null && total > 0L) totalBytes = total
-                            progress = pct
+                if (cancel.get() || gen != generation.get()) throw DownloadCancelledException()
+                val dir = UpdateDownloadCache.begin(app)
+                try {
+                    val apkFile = File(dir, target.apkName)
+                    var lastPct = -1
+                    var lastNotifyMs = 0L
+                    UpdateClient.downloadWithFallback(
+                        target.apkUrl,
+                        target.fallbackApkUrl,
+                        apkFile,
+                        cancel,
+                        opener,
+                        activeConn,
+                    ) { written, total ->
+                        val pct = if (total != null && total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else -1
+                        val now = System.currentTimeMillis()
+                        if (pct != lastPct || now - lastNotifyMs >= 250L) {
+                            lastPct = pct
+                            lastNotifyMs = now
+                            postIfCurrent(gen) {
+                                downloadedBytes = written
+                                if (total != null && total > 0L) totalBytes = total
+                                progress = pct
+                            }
                         }
                     }
+                    if (cancel.get() || gen != generation.get()) throw DownloadCancelledException()
+                    postIfCurrent(gen) {
+                        stage = UpdateStage.VERIFYING
+                        message = "正在校验 SHA-256 与应用签名..."
+                    }
+                    dir to UpdateInstaller.verifyApk(app, apkFile, expectedSha)
+                } catch (e: Throwable) {
+                    UpdateDownloadCache.release(dir, delete = true)
+                    throw e
                 }
-                if (cancel.get() || gen != generation.get()) throw DownloadCancelledException()
-                postIfCurrent(gen) {
-                    stage = UpdateStage.VERIFYING
-                    message = "正在校验 SHA-256 与应用签名..."
-                }
-                UpdateInstaller.verifyApk(app, apkFile, expectedSha)
             }
             main.post {
                 if (gen != generation.get()) {
-                    UpdateDownloadCache.release(dir, delete = true)
+                    outcome.getOrNull()?.let { releaseFile(it.first) }
                     return@post
                 }
                 outcome.fold(
-                    onSuccess = { v ->
+                    onSuccess = { (dir, v) ->
                         UpdateDownloadCache.retain(dir)
                         downloadDir = dir
                         verified = v
@@ -303,7 +336,6 @@ object Updater {
                         Logs.ok("更新包已就绪：${v.file.name} (${v.versionName}, code=${v.versionCode})")
                     },
                     onFailure = { err ->
-                        UpdateDownloadCache.release(dir, delete = true)
                         if (err is DownloadCancelledException || cancel.get()) {
                             stage = if (available != null) UpdateStage.AVAILABLE else UpdateStage.IDLE
                             message = "已取消下载"
@@ -455,16 +487,18 @@ object Updater {
         val old = downloadDir
         downloadDir = null
         verified = null
-        if (old != null) {
-            if (asyncDelete && Looper.myLooper() == Looper.getMainLooper()) {
-                UpdateDownloadCache.release(old, delete = false)
-                Thread({ runCatching { old.deleteRecursively() } }, "update-del").apply {
-                    isDaemon = true
-                    start()
-                }
-            } else {
-                UpdateDownloadCache.release(old, delete = true)
+        if (old != null) releaseFile(old, asyncDelete)
+    }
+
+    private fun releaseFile(old: File, asyncDelete: Boolean = true) {
+        if (asyncDelete && Looper.myLooper() == Looper.getMainLooper()) {
+            UpdateDownloadCache.release(old, delete = false)
+            Thread({ runCatching { old.deleteRecursively() } }, "update-del").apply {
+                isDaemon = true
+                start()
             }
+        } else {
+            UpdateDownloadCache.release(old, delete = true)
         }
     }
 

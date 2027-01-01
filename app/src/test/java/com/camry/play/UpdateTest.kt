@@ -38,6 +38,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
@@ -107,6 +108,13 @@ class UpdateTest {
         """.trimIndent()
         assertNull(UpdateCatalog.parse(httpJson, allowHttp = false))
         assertTrue(UpdateCatalog.parse(httpJson, allowHttp = true) is UpdateCatalog.Parsed.Release)
+
+        // 仅含不兼容架构（如 arm64-v8a）时不得误下发给 armeabi-v7a 车机
+        val wrongArch = """
+            {"schemaVersion":1,"version":"0.2.18","versionCode":56,
+             "artifacts":[{"name":"a-arm64.apk","arch":"arm64-v8a","url":"https://example.com/a-arm64.apk"}]}
+        """.trimIndent()
+        assertTrue(UpdateCatalog.parse(wrongArch, allowHttp = false) is UpdateCatalog.Parsed.NoUpdateAvailable)
     }
 
     @Test
@@ -311,6 +319,96 @@ class UpdateTest {
     }
 
     @Test
+    fun cachedUpdateIsRestoredWithoutBlockingStartup() {
+        val ctx = RuntimeEnvironment.getApplication()
+        Updater.resetForTest()
+        val target = com.camry.play.update.UpdateRelease("9.0.0", 9999, "update.apk", "https://example.org/update.apk")
+        UpdateStore.saveAvailable(ctx, target, UpdateStore.channel(ctx))
+        Updater.restoreAvailable(ctx)
+        waitForStage(UpdateStage.AVAILABLE)
+        assertEquals(target, Updater.release)
+        assertEquals(target, Updater.available)
+    }
+
+    @Test
+    fun staleStartupCacheCannotOverwriteANewSource() {
+        val ctx = RuntimeEnvironment.getApplication()
+        Updater.resetForTest()
+        val target = com.camry.play.update.UpdateRelease("9.0.0", 9999, "update.apk", "https://example.org/update.apk")
+        UpdateStore.saveAvailable(ctx, target, UpdateStore.channel(ctx))
+        // 读取结束、回调还在主线程队列里时切换源。
+        val worker = Updater.restoreAvailable(ctx)
+        worker.join(3000)
+        assertFalse(worker.isAlive)
+        Updater.setCustomSource(ctx, "https://example.org/new.json")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(UpdateStage.IDLE, Updater.stage)
+        assertNull(Updater.release)
+        assertNull(Updater.available)
+    }
+
+    @Test
+    fun networkSetupFailuresLeaveCheckAndDownloadRetryable() {
+        val ctx = RuntimeEnvironment.getApplication()
+        Updater.connectionFactory = { throw java.io.IOException("网络初始化失败") }
+        Updater.check(ctx)
+        waitForStage(UpdateStage.FAILED)
+        assertTrue(Updater.message.contains("网络初始化失败"))
+        offerUpdate()
+        Updater.connectionFactory = { throw java.io.IOException("下载网络失败") }
+        Updater.download(ctx)
+        waitForStage(UpdateStage.FAILED)
+        assertEquals("下载网络失败", Updater.message)
+        assertNotNull(Updater.release)
+    }
+
+    @Test
+    fun silentCheckClearsWithdrawnAndSupersededOffers() {
+        val ctx = RuntimeEnvironment.getApplication()
+        for (body in listOf("""{"schemaVersion":1,"updateAvailable":false}""", manifest(1))) {
+            offerUpdate()
+            reply(body)
+            Updater.check(ctx, silent = true)
+            waitForStage(UpdateStage.IDLE)
+            assertNull(Updater.available)
+            assertNull(Updater.release)
+            assertNull(UpdateStore.loadAvailable(ctx))
+        }
+    }
+
+    private fun manifest(code: Int) = """{"schemaVersion":1,"version":"0.0.$code","versionCode":$code,
+        "artifacts":[{"name":"test.apk","url":"https://example.org/test.apk"}]}"""
+
+    private fun reply(body: String) {
+        Updater.connectionFactory = { _ ->
+            { url ->
+                object : java.net.HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    override fun getResponseCode() = 200
+                    override fun getInputStream() = body.byteInputStream()
+                }
+            }
+        }
+    }
+
+    private fun offerUpdate() {
+        reply(manifest(9999))
+        Updater.check(RuntimeEnvironment.getApplication())
+        waitForStage(UpdateStage.AVAILABLE)
+    }
+
+    private fun waitForStage(expected: UpdateStage) {
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (Updater.stage != expected && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals(Updater.message, expected, Updater.stage)
+    }
+
+    @Test
     fun silentCheckDoesNotClobberReadyOrInstallingState() {
         val ctx = RuntimeEnvironment.getApplication()
         val dir = UpdateDownloadCache.begin(ctx)
@@ -346,11 +444,55 @@ class UpdateTest {
         val info = talk("GET /info HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
         assertTrue(info.contains(BuildConfig.VERSION_NAME))
 
+        // 浏览器空闲预连接不发数据时，不得阻塞后续请求
+        Socket(local, port).use { idle ->
+            val infoWhileIdle = talk("GET /info HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
+            assertTrue("空闲连接不得阻塞并发请求", infoWhileIdle.contains(BuildConfig.VERSION_NAME))
+            assertTrue(idle.isConnected)
+        }
+
         val badBody = "not-an-apk".toByteArray()
         val req = ("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: ${badBody.size}\r\nX-File-Name: bad.apk\r\n\r\n").toByteArray() + badBody
         val resp = talk(req)
         assertTrue(resp.startsWith("HTTP/1.1 400 "))
         assertTrue(resp.contains("\"ok\":false"))
+    }
+
+    @Test
+    fun restartingUploadClosesOldClientAndReleasesUploadSlot() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val local = InetAddress.getByName("127.0.0.1")
+        val received = AtomicBoolean()
+        fun start() = assertTrue(UpdateUploadServer.start(ctx, local, 0) { _, _ -> received.set(true) })
+        val header = "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\nX-File-Name: partial.apk\r\n\r\n"
+        fun request() = Socket(local, UpdateUploadServer.port).use { s ->
+            s.soTimeout = 3000
+            s.getOutputStream().write((header + "invalid!").toByteArray())
+            s.getInputStream().bufferedReader().readLine()
+        }
+        start()
+        Socket(local, UpdateUploadServer.port).use { old ->
+            old.soTimeout = 3000
+            old.getOutputStream().write((header + "x").toByteArray())
+            val root = UpdateDownloadCache.root(ctx)
+            fun partial() = root.listFiles()?.any { File(it, "partial.apk").exists() } == true
+            for (i in 1..300) {
+                if (partial()) break
+                Thread.sleep(10)
+            }
+            assertTrue("旧连接必须已经开始写文件", partial())
+            assertTrue("同一轮不能重复上传", request().startsWith("HTTP/1.1 409"))
+            UpdateUploadServer.stop()
+            start()
+            assertTrue("新一轮应能进入验包", request().startsWith("HTTP/1.1 400"))
+            try {
+                assertEquals("旧连接已关闭", -1, old.getInputStream().read())
+            } catch (_: SocketException) {
+                // 部分系统关闭连接时返回 reset。
+            }
+            assertTrue(UpdateUploadServer.running)
+            assertFalse(received.get())
+        }
     }
 
     @Test

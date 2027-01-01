@@ -355,7 +355,9 @@ final class Pioneer {
             }
         };
         keyRef = new WeakReference<>(keyListener);
-        KeyManagerController.getInstance(context).registerKeyManagerListener(keyRef, BEFORE_SYSTEM);
+        KeyManagerController km = KeyManagerController.getInstance(context);
+        if (km == null) throw new IllegalStateException("按键服务未就绪");
+        km.registerKeyManagerListener(keyRef, BEFORE_SYSTEM);
     }
 
     // ---------------------------------------------------------------- 音源、麦克风
@@ -366,6 +368,7 @@ final class Pioneer {
     /** 开始收音源变化。回调在调用这个方法的线程上。 */
     void openSource(final Events events) {
         MediaController m = MediaController.getInstance();
+        if (m == null) throw new IllegalStateException("音源服务未就绪");
         mediaListener = new MediaListener() {
             // 车机上两个都有，没确认它叫的是哪一个。收到只是去重新读一次，叫两遍也没关系
             @Override
@@ -409,12 +412,15 @@ final class Pioneer {
 
     /** 车机记着的联网方式，见 [WifiMode]。读不出回 -1。 */
     static int wifiMode() {
+        DataManager dm = DataManager.getInstance();
+        if (dm == null) return -1;
         byte[] data = new byte[4];
         Integer size = new Integer(4);        // 必须是新建的对象，见类注释
-        return DataManager.getInstance().GetDataInfo(WIFI_MODE, data, size) == 0 ? data[0] : -1;
+        return dm.GetDataInfo(WIFI_MODE, data, size) == 0 ? data[0] : -1;
     }
 
     static boolean wifiMode(int mode) {
-        return DataManager.getInstance().SetDataInfo(WIFI_MODE, new byte[]{(byte) mode}, 1) == 0;
+        DataManager dm = DataManager.getInstance();
+        return dm != null && dm.SetDataInfo(WIFI_MODE, new byte[]{(byte) mode}, 1) == 0;
     }
 }

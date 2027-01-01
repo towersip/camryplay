@@ -3,6 +3,7 @@
  * 不带 Opus 的源码。
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdint.h>
@@ -83,21 +84,27 @@ JNIEXPORT void JNICALL Java_com_camry_play_carplay_Opus_encoderFree(JNIEnv *env,
     if (h && f_enc_destroy) f_enc_destroy((void *)(intptr_t)h);
 }
 
-/* 把 pcm 里前 samples 个采样编成一个包，写到 out[off, off+max)。返回包的长度，失败返回负数。 */
+/* 把 pcm 里前 samples 个采样编成一个包，写到 out[off, off+max)。返回包的长度，失败返回负数。
+ * 不在耗时编码期间持有 GetPrimitiveArrayCritical，避免在低配车机上阻塞 ART GC 导致界面掉帧。 */
 JNIEXPORT jint JNICALL Java_com_camry_play_carplay_Opus_encode(JNIEnv *env, jclass c, jlong h, jshortArray pcm, jint samples,
                                                                jbyteArray out, jint off, jint max) {
     (void)c;
     if (!h || !f_encode || !pcm || !out || samples <= 0 || off < 0 || max <= 0) return -1;
     if ((*env)->GetArrayLength(env, pcm) < samples || (jlong)off + max > (*env)->GetArrayLength(env, out)) return -1;
-    jshort *in = (*env)->GetPrimitiveArrayCritical(env, pcm, NULL);
-    if (!in) return -1;
-    jbyte *o = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
-    jint n = -1;
-    if (o) {
-        n = f_encode((void *)(intptr_t)h, in, samples, (unsigned char *)o + off, max);
-        (*env)->ReleasePrimitiveArrayCritical(env, out, o, n < 0 ? JNI_ABORT : 0);
+    int16_t in_stack[2880];
+    unsigned char out_stack[2048];
+    int16_t *in = samples <= 2880 ? in_stack : (int16_t *)malloc((size_t)samples * sizeof(int16_t));
+    unsigned char *o = max <= 2048 ? out_stack : (unsigned char *)malloc((size_t)max);
+    if (!in || !o) {
+        if (in && in != in_stack) free(in);
+        if (o && o != out_stack) free(o);
+        return -1;
     }
-    (*env)->ReleasePrimitiveArrayCritical(env, pcm, in, JNI_ABORT);
+    (*env)->GetShortArrayRegion(env, pcm, 0, samples, in);
+    jint n = f_encode((void *)(intptr_t)h, in, samples, o, max);
+    if (n > 0) (*env)->SetByteArrayRegion(env, out, off, n, (const jbyte *)o);
+    if (in != in_stack) free(in);
+    if (o != out_stack) free(o);
     return n;
 }
 
@@ -125,14 +132,20 @@ JNIEXPORT jint JNICALL Java_com_camry_play_carplay_Opus_decode(JNIEnv *env, jcla
     (void)c;
     if (!h || !f_decode || !data || !pcm || off < 0 || len <= 0 || (jlong)off + len > (*env)->GetArrayLength(env, data)) return -1;
     jint room = (*env)->GetArrayLength(env, pcm);
-    jbyte *in = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
-    if (!in) return -1;
-    jshort *o = (*env)->GetPrimitiveArrayCritical(env, pcm, NULL);
-    jint n = -1;
-    if (o) {
-        n = f_decode((void *)(intptr_t)h, (const unsigned char *)in + off, len, o, room, 0);
-        (*env)->ReleasePrimitiveArrayCritical(env, pcm, o, n < 0 ? JNI_ABORT : 0);
+    if (room <= 0) return -1;
+    unsigned char in_stack[2048];
+    int16_t out_stack[5760];
+    unsigned char *in = len <= 2048 ? in_stack : (unsigned char *)malloc((size_t)len);
+    int16_t *o = room <= 5760 ? out_stack : (int16_t *)malloc((size_t)room * sizeof(int16_t));
+    if (!in || !o) {
+        if (in && in != in_stack) free(in);
+        if (o && o != out_stack) free(o);
+        return -1;
     }
-    (*env)->ReleasePrimitiveArrayCritical(env, data, in, JNI_ABORT);
+    (*env)->GetByteArrayRegion(env, data, off, len, (jbyte *)in);
+    jint n = f_decode((void *)(intptr_t)h, in, len, o, room, 0);
+    if (n > 0) (*env)->SetShortArrayRegion(env, pcm, 0, n, o);
+    if (in != in_stack) free(in);
+    if (o != out_stack) free(o);
     return n;
 }

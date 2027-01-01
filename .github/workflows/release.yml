@@ -116,6 +116,10 @@ jobs:
             --tests "com.camry.play.Api25Test" \
             --tests "com.camry.play.ShareTest" \
             --tests "com.camry.play.SafetyStressTest" \
+            --tests "com.camry.play.Iap2Test" \
+            --tests "com.camry.play.CarPlayIconTest" \
+            --tests "com.camry.play.AudioPacketsTest" \
+            --tests "com.camry.play.PcmJoinTest" \
             :app:assembleRelease \
             -PdebugPage=false \
             -PupdateChannel="${{ steps.meta.outputs.channel }}" \

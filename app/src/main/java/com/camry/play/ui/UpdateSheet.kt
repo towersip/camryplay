@@ -97,8 +97,8 @@ fun updateSheet(a: MainActivity): View {
     val clientId = UpdateStore.clientId(a)
     titleBox.add(a.label("当前 CamryPlay ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 设备 ID $clientId", 19, c.mu))
     head.add(titleBox, 0, WRAP, 1f)
-    val sourceBtn = head.add(a.btn("更新源", R.drawable.ic_sliders, Btn.CTL2) { a.openOverlay(::updateSourceSheet) }, WRAP, 54)
-    val uploadBtn = head.add(a.btn("手机传包", R.drawable.ic_phone, Btn.CTL2) { a.openOverlay(::uploadSheet) }, WRAP, 54)
+    val sourceBtn = head.addZ(a.btn("更新源", R.drawable.ic_sliders, Btn.CTL2) { a.openOverlay(::updateSourceSheet) }, WRAP, 56)
+    val uploadBtn = head.addZ(a.btn("手机传包", R.drawable.ic_phone, Btn.CTL2) { a.openOverlay(::uploadSheet) }, WRAP, 56)
     body.add(head, MATCH, WRAP, mb = 16)
     body.line()
 
@@ -114,12 +114,12 @@ fun updateSheet(a: MainActivity): View {
         if (!busy) Updater.switchChannel(a, channels[idx])
     }
     chRow.add(chSeg)
-    body.add(chRow, MATCH, 78)
+    body.addZ(chRow, MATCH, 80)
     body.line()
 
     // 状态与版本详情区
     val statusBox = a.col(10)
-    statusBox.setPadding(0, a.dp(16), 0, a.dp(16))
+    statusBox.setPadding(0, a.dp(14), 0, a.dp(14))
     val stateLine = statusBox.add(a.label("", 24, c.tx, 500))
     stateLine.maxLines = 2
     val subLine = statusBox.add(a.label("", 19, c.mu))
@@ -129,9 +129,9 @@ fun updateSheet(a: MainActivity): View {
 
     val notesCard = FrameLayout(a)
     notesCard.background = box(c.bg, a.dp(10).toFloat())
-    notesCard.setPadding(a.dp(18), a.dp(14), a.dp(18), a.dp(14))
+    notesCard.setPadding(a.dp(18), a.dp(12), a.dp(18), a.dp(12))
     val notesText = TextView(a).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.dpf(19f))
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.zdpf(19f))
         setTextColor(c.tx)
         setLineSpacing(a.dp(4).toFloat(), 1f)
     }
@@ -139,7 +139,7 @@ fun updateSheet(a: MainActivity): View {
         overScrollMode = View.OVER_SCROLL_NEVER
         addView(notesText, FrameLayout.LayoutParams(MATCH, WRAP))
     }
-    notesCard.addView(notesScroll, FrameLayout.LayoutParams(MATCH, a.dp(132)))
+    notesCard.addView(notesScroll, FrameLayout.LayoutParams(MATCH, a.dp(116)))
     statusBox.add(notesCard, MATCH, WRAP, mt = 4)
     body.add(statusBox, MATCH, WRAP)
     body.line()
@@ -243,34 +243,34 @@ fun updateSheet(a: MainActivity): View {
         foot.removeAllViews()
         when (st) {
             UpdateStage.IDLE, UpdateStage.FAILED -> {
-                foot.add(a.btn("检查更新", R.drawable.ic_update, Btn.PRI) { Updater.check(a) }, WRAP, 62)
+                foot.addZ(a.btn("检查更新", R.drawable.ic_update, Btn.PRI) { Updater.check(a) }, WRAP, 62)
                 foot.space()
-                foot.add(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
             UpdateStage.CHECKING -> {
-                foot.add(a.btn("检查中...", R.drawable.ic_update, Btn.OFF), WRAP, 62)
+                foot.addZ(a.btn("检查中...", R.drawable.ic_update, Btn.OFF), WRAP, 62)
                 foot.space()
-                foot.add(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
             UpdateStage.AVAILABLE -> {
-                foot.add(a.btn("立即下载", R.drawable.ic_update, Btn.PRI) { Updater.download(a) }, WRAP, 62)
-                foot.add(a.btn("重新检查", 0, Btn.CTL2) { Updater.check(a) }, WRAP, 62)
+                foot.addZ(a.btn("立即下载", R.drawable.ic_update, Btn.PRI) { Updater.download(a) }, WRAP, 62)
+                foot.addZ(a.btn("重新检查", 0, Btn.CTL2) { Updater.check(a) }, WRAP, 62)
                 foot.space()
-                foot.add(a.btn("稍后再说", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("稍后再说", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
             UpdateStage.DOWNLOADING -> {
-                foot.add(a.btn("取消下载", 0, Btn.DANGER) { Updater.cancelDownload() }, WRAP, 62)
+                foot.addZ(a.btn("取消下载", 0, Btn.DANGER) { Updater.cancelDownload() }, WRAP, 62)
                 foot.space()
-                foot.add(a.btn("后台继续", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("后台继续", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
             UpdateStage.VERIFYING -> {
-                foot.add(a.btn("校验中...", 0, Btn.OFF), WRAP, 62)
+                foot.addZ(a.btn("校验中...", 0, Btn.OFF), WRAP, 62)
                 foot.space()
-                foot.add(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("关闭", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
             UpdateStage.INSTALLING -> {
                 foot.space()
-                foot.add(a.btn("请稍候", 0, Btn.OFF), WRAP, 62)
+                foot.addZ(a.btn("请稍候", 0, Btn.OFF), WRAP, 62)
             }
             UpdateStage.READY -> {
                 val moving = Car.speed > 0
@@ -278,14 +278,14 @@ fun updateSheet(a: MainActivity): View {
                     subLine.text = "行车中（${Car.speed} km/h）禁止重启车机，请安全停车后再安装"
                     subLine.setTextColor(c.warnTx)
                 }
-                foot.add(a.btn("系统安装器", R.drawable.ic_update, Btn.CTL2) { Updater.installSystem(a) }, WRAP, 62)
+                foot.addZ(a.btn("系统安装器", R.drawable.ic_update, Btn.CTL2) { Updater.installSystem(a) }, WRAP, 62)
                 if (moving) {
-                    foot.add(a.btn("停车后可重启安装", R.drawable.ic_power, Btn.OFF), WRAP, 62)
+                    foot.addZ(a.btn("停车后可重启安装", R.drawable.ic_power, Btn.OFF), WRAP, 62)
                 } else {
                     if (armedRoot) {
                         foot.add(a.label("3 秒后取消", 19, c.mu))
                     }
-                    foot.add(
+                    foot.addZ(
                         a.btn(
                             if (armedRoot) "确认安装并重启" else "一键安装并重启",
                             R.drawable.ic_power,
@@ -306,7 +306,7 @@ fun updateSheet(a: MainActivity): View {
                     )
                 }
                 foot.space()
-                foot.add(a.btn("完成", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
+                foot.addZ(a.btn("完成", 0, Btn.CTL2) { a.closeOverlay() }, WRAP, 62)
             }
         }
     }
@@ -317,7 +317,7 @@ fun updateSheet(a: MainActivity): View {
         { Updater.listen(listener); render() },
         { Updater.unlisten(listener); body.removeCallbacks(disarmRoot) },
     )
-    return a.modal(860, body)
+    return a.modal(900, body)
 }
 
 /** 自定义更新源弹窗：支持自建 DiPlay 更新服务、静态 JSON 清单或 GitHub 仓库。 */
@@ -332,7 +332,7 @@ fun updateSourceSheet(a: MainActivity): View {
     val input = EditText(a).apply {
         setText(UpdateStore.customSource(a))
         hint = if (BuildConfig.UPDATE_API_BASE_URL.isNotEmpty()) BuildConfig.UPDATE_API_BASE_URL else "github:${BuildConfig.UPDATE_GITHUB_REPO}"
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.dpf(22f))
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, a.zdpf(22f))
         setTextColor(c.tx)
         setHintTextColor(c.mu)
         typeface = Typeface.MONOSPACE
@@ -341,21 +341,21 @@ fun updateSourceSheet(a: MainActivity): View {
         background = box(c.bg, a.dp(10).toFloat(), a.dp(1), c.ln)
         setPadding(a.dp(16), a.dp(14), a.dp(16), a.dp(14))
     }
-    body.add(input, MATCH, 64, mt = 4)
+    body.addZ(input, MATCH, 64, mt = 4)
 
     val err = a.label("", 19, c.bad)
     body.add(err)
 
     val presets = a.row(10)
-    presets.add(a.btn("恢复默认源", 0, Btn.CTL2) {
+    presets.addZ(a.btn("恢复默认源", 0, Btn.CTL2) {
         input.setText("")
         err.text = ""
     }, WRAP, 54)
-    presets.add(a.btn("我的 GitHub", 0, Btn.CTL2) {
+    presets.addZ(a.btn("我的 GitHub", 0, Btn.CTL2) {
         input.setText("github:${BuildConfig.UPDATE_GITHUB_REPO}")
         err.text = ""
     }, WRAP, 54)
-    presets.add(a.btn("静态 latest.json", 0, Btn.CTL2) {
+    presets.addZ(a.btn("静态 latest.json", 0, Btn.CTL2) {
         input.setText("https://github.com/${BuildConfig.UPDATE_GITHUB_REPO}/releases/latest/download/latest.json")
         err.text = ""
     }, WRAP, 54)
@@ -363,8 +363,8 @@ fun updateSourceSheet(a: MainActivity): View {
 
     val foot = a.row(12)
     foot.space()
-    foot.add(a.btn("返回", 0, Btn.CTL2) { a.openOverlay(::updateSheet) }, WRAP, 60)
-    foot.add(a.btn("保存并检查", 0, Btn.PRI) {
+    foot.addZ(a.btn("返回", 0, Btn.CTL2) { a.openOverlay(::updateSheet) }, WRAP, 60)
+    foot.addZ(a.btn("保存并检查", 0, Btn.PRI) {
         val raw = input.text.toString().trim()
         val check = runCatching {
             UpdateClient.resolveEndpoint(raw, UpdateStore.channel(a), UpdateStore.clientId(a))
@@ -378,7 +378,7 @@ fun updateSourceSheet(a: MainActivity): View {
         Updater.check(a)
     }, WRAP, 60)
     body.add(foot, MATCH, WRAP, mt = 12)
-    return a.modal(820, body)
+    return a.modal(840, body)
 }
 
 /**
@@ -452,13 +452,12 @@ fun uploadSheet(a: MainActivity): View {
     body.add(top, MATCH, WRAP)
     val foot = a.row(12)
     foot.space()
-    foot.add(a.btn("返回", 0, Btn.CTL2) { a.openOverlay(::updateSheet) }, WRAP, 60)
-    foot.add(a.btn("关闭", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 60)
+    foot.addZ(a.btn("返回", 0, Btn.CTL2) { a.openOverlay(::updateSheet) }, WRAP, 60)
+    foot.addZ(a.btn("关闭", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 60)
     body.add(foot, MATCH, WRAP, mt = 24)
 
     body.whileAttached({
         UpdateUploadServer.start(a) { dir, verified ->
-            UpdateUploadServer.stop()
             Updater.acceptLocalApk(dir, verified)
             body.post { if (body.isAttachedToWindow) a.openOverlay(::updateSheet) }
         }
@@ -467,8 +466,8 @@ fun uploadSheet(a: MainActivity): View {
         Hotspot.onChange = look
         look.run()
     }, {
-        Hotspot.onChange = null
+        if (Hotspot.onChange === look) Hotspot.onChange = null
         UpdateUploadServer.stop()
     })
-    return a.modal(820, body)
+    return a.modal(840, body)
 }

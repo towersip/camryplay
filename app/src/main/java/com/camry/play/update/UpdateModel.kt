@@ -214,17 +214,19 @@ object UpdateCatalog {
         val artifacts = manifest.optJSONArray("artifacts") ?: return null
         var armeabi: JSONObject? = null
         var universal: JSONObject? = null
-        var firstApk: JSONObject? = null
+        var unspecified: JSONObject? = null
+        var sawIncompatible = false
         for (i in 0 until artifacts.length()) {
             val a = artifacts.optJSONObject(i) ?: continue
             if (!a.optString("name").trim().endsWith(".apk", ignoreCase = true)) continue
-            if (firstApk == null) firstApk = a
             when (a.optString("arch").trim().lowercase()) {
                 "armeabi-v7a" -> if (armeabi == null) armeabi = a
                 "universal" -> if (universal == null) universal = a
+                "" -> if (unspecified == null) unspecified = a
+                else -> sawIncompatible = true
             }
         }
-        val artifact = armeabi ?: universal ?: firstApk ?: return null
+        val artifact = armeabi ?: universal ?: unspecified ?: return if (sawIncompatible) Parsed.NoUpdateAvailable else null
 
         val apkName = sanitizeFileName(artifact.optString("name")) ?: return null
         val apkUrl = validUrl(artifact.optString("url"), allowHttp) ?: return null

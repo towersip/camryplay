@@ -1,13 +1,20 @@
 package com.camry.play
 
+import android.os.Binder
 import android.os.Parcel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /** 底栏的开关：只改我们自己那个画面的「底栏状态」，别的属性原样写回去。 */
 @RunWith(RobolectricTestRunner::class)
@@ -20,11 +27,19 @@ class BarsTest {
         val calls = ArrayList<Int>()
 
         fun call(code: Int, fill: ((Parcel) -> kotlin.Unit)?, read: (Parcel) -> kotlin.Unit) {
-            calls.add(code)
             val data = Parcel.obtain()
             val reply = Parcel.obtain()
             fill?.invoke(data)
             data.setDataPosition(0)
+            transact(code, data, reply)
+            reply.setDataPosition(0)
+            read(reply)
+            data.recycle()
+            reply.recycle()
+        }
+
+        fun transact(code: Int, data: Parcel, reply: Parcel) {
+            calls.add(code)
             when (code) {
                 30 -> reply.writeStringList(tops)
                 6 -> {
@@ -38,10 +53,6 @@ class BarsTest {
                     views[id] = Array(Bars.SHAPE.length) { if (Bars.SHAPE[it] == 's') data.readString()!! else data.readInt() }
                 }
             }
-            reply.setDataPosition(0)
-            read(reply)
-            data.recycle()
-            reply.recycle()
         }
     }
 
@@ -58,6 +69,55 @@ class BarsTest {
     @Before
     fun forget() {
         Bars.mine = null
+    }
+
+    @Test
+    fun togglesDuringWriteAreSerializedAndLastRequestWins() {
+        val app = RuntimeEnvironment.getApplication()
+        val writing = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val refreshed = LinkedBlockingQueue<Thread>()
+        val binder = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                data.enforceInterface("jp.pioneer.ceam.carmodeservice.ICarModeStub")
+                if (code == 8) {
+                    writing.countDown()
+                    resume.await(3, TimeUnit.SECONDS)
+                }
+                reply!!.writeNoException()
+                unit.transact(code, data, reply)
+                if (code == 29) refreshed.add(Thread.currentThread())
+                return true
+            }
+        }
+        fun worker() = checkNotNull(refreshed.poll(3, TimeUnit.SECONDS)) { "底栏未刷新" }
+        fun join(t: Thread) {
+            t.join(3000)
+            assertFalse("队列清空后应退出", t.isAlive)
+        }
+        val id = "COM_GTMC_APP_FENGYUNYX_B819"
+        Bars.onServiceDisconnected(null)
+        Bars.mine = id
+        try {
+            Bars.bottom(app, true)
+            Bars.onServiceConnected(null, binder)
+            join(worker())
+            Bars.bottom(app, false)
+            assertTrue(writing.await(3, TimeUnit.SECONDS))
+            repeat(20) { Bars.bottom(app, true) } // 与尚未写完时的缓存相同，也必须排队
+            resume.countDown()
+            val first = worker()
+            assertEquals("两次刷新应由同一线程串行完成", first, worker())
+            join(first)
+            assertEquals(2, unit.calls.count { it == 8 })
+            assertEquals(1, unit.views.getValue(id)[Bars.AT_BOTTOM])
+            Bars.bottom(app, false)
+            join(worker())
+            assertEquals(0, unit.views.getValue(id)[Bars.AT_BOTTOM])
+        } finally {
+            resume.countDown()
+            Bars.onServiceDisconnected(null)
+        }
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.camry.play
 
 import android.content.Context
 import android.media.AudioManager
+import com.camry.play.carplay.Info
 
 /**
  * 投屏的声音从车机的哪条通道出去，和出声、录音要向车机拿的几样东西。
@@ -57,7 +58,7 @@ object Route {
     }
 
     /** 是不是音乐。主声道上只有写明是音乐的才算：导航播报也会走主声道，用途是 default。 */
-    fun isMusic(type: Int, audioType: String) = type == 102 || audioType == "media"
+    fun isMusic(type: Int, audioType: String) = Info.isMusic(type, audioType)
 
     /**
      * 现在有哪几种声音。哪个线程都能调。
@@ -99,11 +100,12 @@ object Route {
         check()
     }
 
-    /** 车机通知音源换了。 */
-    internal fun refresh(p: Pioneer?) {
-        switching = false
+    /** 车机通知音源换了。切音源过程中会先回调一次 0（旧音源退出），此时保持 switching 防止提前抢麦克风后被车机重置。 */
+    internal fun refresh(p: Pioneer?) = safely {
+        val now = p?.source() ?: Pioneer.MEDIA_SOURCE
+        if (now != 0) switching = false
         apply(p)
-        if (mic) check()
+        if (mic && !switching) check()
     }
 
     private fun check() = Car.onSource(SETTLE) { p ->

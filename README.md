@@ -7,9 +7,12 @@
 > 安装会顶替车机里的「丰云悦享」，运行时会用到系统最高权限（root）。
 > 动手前请先读完下面的[风险](#风险)，并按[安装文档](INSTALL.md)备份。装了就表示你自己承担全部后果。
 
-![已连接](screenshots/connected.png)
+> [!TIP]
+> **新版 UI 入口**：查看全新 iOS 26/27 CarPlay 风格日/夜全页界面实拍 → **[新版 UI 预览与说明（UI.md）](UI.md)** · **[下载最新安装包（Releases）](https://github.com/towersip/camryplay/releases/latest)**
 
-[安装文档](INSTALL.md) · [每个版本的功能](CHANGELOG.md) · [反馈问题](FEEDBACK.md) · [开发规范](CONTRIBUTING.md) · [授权协议](LICENSE)
+![已连接（新版 UI）](screenshots/connected.png)
+
+[新版 UI 预览](UI.md) · [安装文档](INSTALL.md) · [每个版本的功能](CHANGELOG.md) · [反馈问题](FEEDBACK.md) · [开发规范](CONTRIBUTING.md) · [授权协议](LICENSE)
 
 ## 风险
 
@@ -106,7 +109,7 @@
 
 ## 界面
 
-图片由应用自己的界面代码画出来，手机名、用时、车速都是示例数据。
+新版 iOS 26/27 CarPlay 风格完整日/夜高清实拍截图请查看 **[新版 UI 预览（UI.md）](UI.md)**。以下为经典版对照截图（手机名、用时、车速为示例数据）：
 
 | 白天，未连接 | 连接中 |
 |---|---|

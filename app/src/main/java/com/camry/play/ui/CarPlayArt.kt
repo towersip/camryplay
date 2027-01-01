@@ -1,12 +1,14 @@
 package com.camry.play.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
@@ -40,14 +42,45 @@ fun gradientBox(
  */
 class CarPlayWallpaperView(ctx: Context) : View(ctx) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val path = Path()
+    private val dst = Rect()
 
     override fun onDraw(cv: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
         val night = Theme.c.isNight
+        // 静态丝带流光壁纸按半分辨率离线缓存（640×360 ≈ 900 KB，硬件双线性放大无损观感），
+        // 把每帧 6 次全屏 Shader + 贝塞尔重绘压缩为 1 次单纹理贴图
+        val bw = maxOf(1, w / 2)
+        val bh = maxOf(1, h / 2)
+        var bmp = cachedBmp
+        if (bmp == null || bmp.isRecycled || cachedW != bw || cachedH != bh || cachedNight != night) {
+            bmp = try {
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also {
+                    renderWallpaper(Canvas(it), bw.toFloat(), bh.toFloat(), night)
+                }
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            if (bmp != null) {
+                // 不主动 recycle 旧位图，交由 GC 回收，避免 API 25 RenderThread 仍在提交旧帧时触发异常
+                cachedBmp = bmp
+                cachedW = bw
+                cachedH = bh
+                cachedNight = night
+            }
+        }
+        if (bmp != null) {
+            dst.set(0, 0, w, h)
+            cv.drawBitmap(bmp, null, dst, bmpPaint)
+        } else {
+            renderWallpaper(cv, w.toFloat(), h.toFloat(), night)
+        }
+    }
 
+    private fun renderWallpaper(cv: Canvas, w: Float, h: Float, night: Boolean) {
         // 1) 底层基底渐变（iOS 26/27 CarPlay 钛金石墨暗夜 / 暖珍珠钛银白昼，零荧光蓝）
         p.shader = LinearGradient(
             0f, 0f, w, h,
@@ -114,6 +147,14 @@ class CarPlayWallpaperView(ctx: Context) : View(ctx) {
             Shader.TileMode.CLAMP,
         )
         cv.drawPath(path, p)
+        p.shader = null
+    }
+
+    companion object {
+        private var cachedBmp: Bitmap? = null
+        private var cachedW = 0
+        private var cachedH = 0
+        private var cachedNight = false
     }
 }
 
@@ -130,6 +171,12 @@ class HeroCarView(ctx: Context) : View(ctx) {
     }
     private val path = Path()
     private val rect = RectF()
+    private var cache: Bitmap? = null
+    private var cacheW = 0
+    private var cacheH = 0
+    private var cacheNight = false
+    private var cacheState = Int.MIN_VALUE
+    private var cacheScale = 0f
 
     var connState: Int = Session.IDLE
         set(v) {
@@ -139,13 +186,42 @@ class HeroCarView(ctx: Context) : View(ctx) {
             }
         }
 
+    override fun onDetachedFromWindow() {
+        cache = null
+        cacheW = 0
+        cacheH = 0
+        super.onDetachedFromWindow()
+    }
+
     override fun onDraw(cv: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        val wi = width
+        val hi = height
+        if (wi <= 0 || hi <= 0) return
         val night = Theme.c.isNight
-        val corner = context.dpf(26f)
         val u = context.uiScale()
+        var bmp = cache
+        if (bmp == null || bmp.isRecycled || cacheW != wi || cacheH != hi || cacheNight != night || cacheState != connState || cacheScale != u) {
+            bmp = try {
+                Bitmap.createBitmap(wi, hi, Bitmap.Config.ARGB_8888).also {
+                    renderHero(Canvas(it), wi.toFloat(), hi.toFloat(), night, u)
+                }
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            cache = bmp
+            if (bmp != null) {
+                cacheW = wi
+                cacheH = hi
+                cacheNight = night
+                cacheState = connState
+                cacheScale = u
+            }
+        }
+        if (bmp != null) cv.drawBitmap(bmp, 0f, 0f, null) else renderHero(cv, wi.toFloat(), hi.toFloat(), night, u)
+    }
+
+    private fun renderHero(cv: Canvas, w: Float, h: Float, night: Boolean, u: Float) {
+        val corner = context.dpf(26f)
 
         cv.save()
         rect.set(0f, 0f, w, h)
@@ -296,6 +372,7 @@ class HeroCarView(ctx: Context) : View(ctx) {
             path.close()
             cv.drawPath(path, paint)
         }
+        paint.shader = null
         cv.restore()
     }
 }
@@ -303,7 +380,14 @@ class HeroCarView(ctx: Context) : View(ctx) {
 /**
  * 真实 iOS CarPlay 风格精绘圆角矩形（Squircle）App 图标（纯 Canvas，零外部图片）。
  */
-class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
+class SquircleBadge(ctx: Context, kind: Int) : View(ctx) {
+    var kind: Int = kind
+        set(v) {
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -312,6 +396,11 @@ class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
     }
     private val path = Path()
     private val rect = RectF()
+    private val arc = RectF()
+    private var cachedShader: Shader? = null
+    private var cachedW = 0
+    private var cachedH = 0
+    private var cachedKind = Int.MIN_VALUE
 
     override fun onDraw(cv: Canvas) {
         val w = width.toFloat()
@@ -331,7 +420,7 @@ class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
                 fillGrad(cv, w, h, r, c1, c2)
                 stroke.color = Color.WHITE
                 stroke.strokeWidth = w * 0.088f
-                val arc = RectF(w * 0.21f, h * 0.21f, w * 0.79f, h * 0.79f)
+                arc.set(w * 0.21f, h * 0.21f, w * 0.79f, h * 0.79f)
                 cv.drawArc(arc, 38f, 284f, false, stroke)
                 paint.shader = null
                 paint.color = Color.WHITE
@@ -438,12 +527,22 @@ class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
             }
             else -> {
                 // Siri / 诊断极光球
-                paint.shader = RadialGradient(
-                    w * 0.32f, h * 0.30f, w * 0.85f,
-                    intArrayOf(0xFF64D2FF.toInt(), 0xFF0A84FF.toInt(), 0xFF5E5CE6.toInt(), 0xFF1A1038.toInt()),
-                    floatArrayOf(0f, 0.35f, 0.70f, 1f),
-                    Shader.TileMode.CLAMP,
-                )
+                val sh = if (cachedShader != null && cachedW == width && cachedH == height && cachedKind == kind) {
+                    cachedShader!!
+                } else {
+                    RadialGradient(
+                        w * 0.32f, h * 0.30f, w * 0.85f,
+                        DIAG_COLORS,
+                        DIAG_STOPS,
+                        Shader.TileMode.CLAMP,
+                    ).also {
+                        cachedShader = it
+                        cachedW = width
+                        cachedH = height
+                        cachedKind = kind
+                    }
+                }
+                paint.shader = sh
                 cv.drawRoundRect(rect, r, r, paint)
                 stroke.color = Color.WHITE
                 stroke.strokeWidth = w * 0.078f
@@ -460,11 +559,23 @@ class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
     }
 
     private fun fillGrad(cv: Canvas, w: Float, h: Float, r: Float, c1: Int, c2: Int) {
-        paint.shader = LinearGradient(0f, 0f, w * 0.55f, h, c1, c2, Shader.TileMode.CLAMP)
+        val sh = if (cachedShader != null && cachedW == width && cachedH == height && cachedKind == kind) {
+            cachedShader!!
+        } else {
+            LinearGradient(0f, 0f, w * 0.55f, h, c1, c2, Shader.TileMode.CLAMP).also {
+                cachedShader = it
+                cachedW = width
+                cachedH = height
+                cachedKind = kind
+            }
+        }
+        paint.shader = sh
         cv.drawRoundRect(rect, r, r, paint)
     }
 
     companion object {
+        private val DIAG_COLORS = intArrayOf(0xFF64D2FF.toInt(), 0xFF0A84FF.toInt(), 0xFF5E5CE6.toInt(), 0xFF1A1038.toInt())
+        private val DIAG_STOPS = floatArrayOf(0f, 0.35f, 0.70f, 1f)
         const val CARPLAY_OK = 0
         const val CARPLAY_RUN = 1
         const val CARPLAY_IDLE = 2
@@ -480,18 +591,25 @@ class SquircleBadge(ctx: Context, var kind: Int) : View(ctx) {
 }
 
 /**
- * 真实 iOS CarPlay 左侧窄 Dock 顶部居中状态组：
- * 大号时间 + 4 格信号 & 5G/2.4G/USB + 绿色电池图标。
+ * 左侧窄 Dock 顶部居中状态组：
+ * 真实系统时间 + 真实连接状态点与通道（USB / 5G / 2.4G）。
  */
 class DockHeaderView(ctx: Context) : LinearLayout(ctx) {
     private val clock: TextView
-    private val signalIcon: View
+    private val modePill: LinearLayout
+    private val stateDot: View
     private val modeText: TextView
-    private val batteryIcon: View
+    private var lastClock = ""
+    private var lastMode = ""
+    private var lastState = Int.MIN_VALUE
+    private var lastNight = false
     private val ticker = object : Runnable {
         override fun run() {
-            refresh()
-            postDelayed(this, 30_000L)
+            val cal = Calendar.getInstance()
+            refresh(cal)
+            // 对齐整分跳变：从每 30 秒唤醒降至每 60 秒一次，同时时钟跳分更精准
+            val delay = ((60 - cal.get(Calendar.SECOND)) * 1000L - cal.get(Calendar.MILLISECOND) + 50L).coerceIn(1_000L, 60_000L)
+            postDelayed(this, delay)
         }
     }
 
@@ -499,73 +617,45 @@ class DockHeaderView(ctx: Context) : LinearLayout(ctx) {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         val c = Theme.c
-        clock = ctx.label("", 21, c.tx, 600)
-        add(clock, WRAP, WRAP, mb = 2)
+        clock = ctx.label("", 24, c.tx, 600)
+        add(clock, WRAP, WRAP, mb = 4)
 
-        val sigRow = ctx.row(5, Gravity.CENTER)
-        signalIcon = object : View(ctx) {
-            private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val r = RectF()
-            override fun onDraw(cv: Canvas) {
-                val w = width.toFloat()
-                val h = height.toFloat()
-                if (w <= 0f || h <= 0f) return
-                p.color = Theme.c.tx
-                val bw = w * 0.17f
-                val gap = w * 0.09f
-                val heights = floatArrayOf(0.36f, 0.56f, 0.78f, 1.0f)
-                for (i in 0..3) {
-                    val x = i * (bw + gap)
-                    val bh = h * heights[i]
-                    r.set(x, h - bh, x + bw, h)
-                    cv.drawRoundRect(r, bw * 0.35f, bw * 0.35f, p)
-                }
-            }
-        }
-        sigRow.add(signalIcon, 18, 11)
-        modeText = sigRow.add(ctx.label("", 13, c.tx, 600))
-        add(sigRow, WRAP, WRAP, mb = 5)
-
-        batteryIcon = object : View(ctx) {
-            private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val st = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-            private val r = RectF()
-            override fun onDraw(cv: Canvas) {
-                val w = width.toFloat()
-                val h = height.toFloat()
-                if (w <= 0f || h <= 0f) return
-                val d = context.uiScale()
-                val bodyW = w - 3.5f * d
-                val sw = 1.5f * d
-                st.color = Theme.c.tx
-                st.strokeWidth = sw
-                r.set(sw / 2f, sw / 2f, bodyW - sw / 2f, h - sw / 2f)
-                cv.drawRoundRect(r, 4f * d, 4f * d, st)
-
-                p.color = if (Session.state == Session.CONNECTED) Theme.c.ok else Theme.c.tx
-                val pad = 2.8f * d
-                r.set(pad, pad, pad + (bodyW - pad * 2f) * 0.76f, h - pad)
-                cv.drawRoundRect(r, 2f * d, 2f * d, p)
-
-                p.color = Theme.c.tx
-                p.alpha = 180
-                r.set(bodyW + 1f * d, h * 0.30f, w, h * 0.70f)
-                cv.drawRoundRect(r, 1.2f * d, 1.2f * d, p)
-                p.alpha = 255
-            }
-        }
-        add(batteryIcon, 32, 14)
+        modePill = ctx.row(5, Gravity.CENTER)
+        modePill.setPadding(ctx.dp(10), ctx.dp(3), ctx.dp(10), ctx.dp(3))
+        stateDot = modePill.add(View(ctx), 7, 7)
+        modeText = modePill.add(ctx.label("", 13, c.mu, 600))
+        add(modePill, WRAP, WRAP)
         refresh()
     }
 
-    fun refresh() {
-        val cal = Calendar.getInstance()
+    fun refresh(cal: Calendar = Calendar.getInstance()) {
+        val c = Theme.c
         val hh = cal.get(Calendar.HOUR_OF_DAY)
         val mm = cal.get(Calendar.MINUTE)
-        clock.text = (if (hh < 10) "0" else "") + hh + ":" + (if (mm < 10) "0" else "") + mm
-        modeText.text = if (Session.wired) "USB" else if (Prefs[Prefs.BAND] == 0) "5G" else "2.4G"
-        signalIcon.invalidate()
-        batteryIcon.invalidate()
+        val clockStr = (if (hh < 10) "0" else "") + hh + ":" + (if (mm < 10) "0" else "") + mm
+        if (clockStr != lastClock) {
+            lastClock = clockStr
+            clock.text = clockStr
+        }
+        val modeStr = if (Session.wired) "USB" else if (Prefs[Prefs.BAND] == 0) "5G" else "2.4G"
+        if (modeStr != lastMode) {
+            lastMode = modeStr
+            modeText.text = modeStr
+        }
+        val st = Session.state
+        if (st != lastState || c.isNight != lastNight) {
+            lastState = st
+            lastNight = c.isNight
+            val (bg, dot, fg) = when (st) {
+                Session.CONNECTED -> Triple(c.okBg, c.ok, c.okTx)
+                Session.CONNECTING -> Triple(c.sel, c.ac, c.selTx)
+                Session.FAILED -> Triple(c.badBg, c.bad, c.bad)
+                else -> Triple(c.ctl, c.off, c.mu)
+            }
+            modePill.background = box(bg, context.dp(12).toFloat())
+            stateDot.background = box(dot, context.dp(4).toFloat())
+            modeText.setTextColor(fg)
+        }
     }
 
     private fun syncTicker() {
@@ -658,6 +748,9 @@ class LookModeIcon(ctx: Context) : View(ctx) {
         strokeCap = Paint.Cap.ROUND
     }
     private val path = Path()
+    private val cut = Path()
+    private var moonW = 0
+    private var moonH = 0
 
     override fun onDraw(cv: Canvas) {
         val w = width.toFloat()
@@ -671,22 +764,30 @@ class LookModeIcon(ctx: Context) : View(ctx) {
             st.strokeWidth = 2.1f * u
             cv.drawCircle(cx, cy, 4.2f * u, st)
             for (i in 0 until 8) {
-                val rad = Math.toRadians(i * 45.0)
-                val x1 = cx + (7.2f * u * cos(rad)).toFloat()
-                val y1 = cy + (7.2f * u * sin(rad)).toFloat()
-                val x2 = cx + (9.6f * u * cos(rad)).toFloat()
-                val y2 = cy + (9.6f * u * sin(rad)).toFloat()
+                val x1 = cx + 7.2f * u * SUN_COS[i]
+                val y1 = cy + 7.2f * u * SUN_SIN[i]
+                val x2 = cx + 9.6f * u * SUN_COS[i]
+                val y2 = cy + 9.6f * u * SUN_SIN[i]
                 cv.drawLine(x1, y1, x2, y2, st)
             }
         } else {
             p.color = Theme.c.ac
-            path.reset()
-            path.addCircle(cx, cy, 7.6f * u, Path.Direction.CW)
-            val cut = Path()
-            cut.addCircle(cx + 3.6f * u, cy - 2.6f * u, 6.4f * u, Path.Direction.CW)
-            path.op(cut, Path.Op.DIFFERENCE)
+            if (moonW != width || moonH != height) {
+                path.reset()
+                path.addCircle(cx, cy, 7.6f * u, Path.Direction.CW)
+                cut.reset()
+                cut.addCircle(cx + 3.6f * u, cy - 2.6f * u, 6.4f * u, Path.Direction.CW)
+                path.op(cut, Path.Op.DIFFERENCE)
+                moonW = width
+                moonH = height
+            }
             cv.drawPath(path, p)
         }
+    }
+
+    companion object {
+        private val SUN_COS = FloatArray(8) { cos(Math.toRadians(it * 45.0)).toFloat() }
+        private val SUN_SIN = FloatArray(8) { sin(Math.toRadians(it * 45.0)).toFloat() }
     }
 }
 
@@ -764,7 +865,7 @@ class MiniEqBarsView(ctx: Context) : View(ctx) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val bars = if (active) floatArrayOf(0.55f, 1.0f, 0.72f, 0.42f) else floatArrayOf(0.28f, 0.36f, 0.28f, 0.24f)
+        val bars = if (active) ACTIVE_BARS else IDLE_BARS
         val bw = w * 0.16f
         val gap = (w - bw * 4f) / 3f
         p.color = if (active) 0xFFFF375F.toInt() else Theme.c.off
@@ -774,6 +875,11 @@ class MiniEqBarsView(ctx: Context) : View(ctx) {
             r.set(x, h - bh, x + bw, h)
             cv.drawRoundRect(r, bw / 2f, bw / 2f, p)
         }
+    }
+
+    companion object {
+        private val ACTIVE_BARS = floatArrayOf(0.55f, 1.0f, 0.72f, 0.42f)
+        private val IDLE_BARS = floatArrayOf(0.28f, 0.36f, 0.28f, 0.24f)
     }
 }
 
@@ -799,7 +905,7 @@ class CarPlayPreviewView(ctx: Context) : View(ctx) {
         val look = Prefs[Prefs.CAR_LOOK]
         val darkCar = look == 2 || (look == 0 && Theme.c.isNight)
         val dockBottom = Prefs.on(Prefs.DOCK)
-        val uiScale = floatArrayOf(0.88f, 1.0f, 1.14f)[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)]
+        val uiScale = UI_SCALES[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)]
         val topPad = if (Prefs.on(Prefs.TOP_BAR)) 34f * s else 0f
         val botPad = if (Prefs.on(Prefs.BOTTOM_BAR)) 28f * s else 0f
 
@@ -909,7 +1015,7 @@ class CarPlayPreviewView(ctx: Context) : View(ctx) {
         cv.drawRoundRect(r, 4f * s, 4f * s, p)
 
         p.color = if (darkCar) 0xFF14151B.toInt() else 0xFFF5F6F8.toInt()
-        val dockColors = intArrayOf(0xFF30D158.toInt(), 0xFFFA233B.toInt(), 0xFF636874.toInt(), 0xFF8E8E93.toInt())
+        val dockColors = DOCK_COLORS
         if (!dockBottom) {
             cv.drawRect(0f, topPad, dockW, h - botPad, p)
             tx.color = cardTx
@@ -952,6 +1058,11 @@ class CarPlayPreviewView(ctx: Context) : View(ctx) {
         }
         cv.restore()
     }
+
+    companion object {
+        private val UI_SCALES = floatArrayOf(0.88f, 1.0f, 1.14f)
+        private val DOCK_COLORS = intArrayOf(0xFF30D158.toInt(), 0xFFFA233B.toInt(), 0xFF636874.toInt(), 0xFF8E8E93.toInt())
+    }
 }
 
 /**
@@ -967,13 +1078,35 @@ class ClusterPreviewView(ctx: Context) : View(ctx) {
     private val tx = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
     private val r = RectF()
+    private var shaderW = 0
+    private var shaderH = 0
+    private var bgShader: LinearGradient? = null
+    private val eqShaders = arrayOfNulls<LinearGradient>(EQ_BARS.size)
+
+    private fun fitText(paint: Paint, text: String, maxW: Float): String {
+        if (maxW <= 0f || paint.measureText(text) <= maxW) return text
+        val ell = "…"
+        val ellW = paint.measureText(ell)
+        if (maxW <= ellW) return ell
+        val n = paint.breakText(text, true, maxW - ellW, null)
+        return if (n <= 0) ell else text.substring(0, n) + ell
+    }
 
     override fun onDraw(cv: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val s = w / 2064f
-        val rad = context.dpf(22f)
+        val u = minOf(h / 188f, w / 1040f)
+        val rad = context.dpf(20f)
+        if (shaderW != width || shaderH != height || bgShader == null) {
+            shaderW = width
+            shaderH = height
+            bgShader = LinearGradient(0f, 0f, w, h, BG_COLORS, null, Shader.TileMode.CLAMP)
+            for (i in EQ_BARS.indices) {
+                val yTop = 138f * u - EQ_BARS[i] * 74f * u
+                eqShaders[i] = LinearGradient(0f, yTop, 0f, 138f * u, EQ_COLORS, null, Shader.TileMode.CLAMP)
+            }
+        }
 
         cv.save()
         r.set(0f, 0f, w, h)
@@ -981,169 +1114,190 @@ class ClusterPreviewView(ctx: Context) : View(ctx) {
         path.addRoundRect(r, rad, rad, Path.Direction.CW)
         cv.clipPath(path)
 
-        p.shader = LinearGradient(0f, 0f, w, h, intArrayOf(0xFF0E1016.toInt(), 0xFF171A24.toInt(), 0xFF0E1016.toInt()), null, Shader.TileMode.CLAMP)
+        p.shader = bgShader
         cv.drawRect(0f, 0f, w, h, p)
         p.shader = null
 
+        val divX = w * 0.515f
         val hudOn = Prefs.on(Prefs.HUD)
         val hudAlpha = if (hudOn) 255 else 72
 
-        val roadCx = 186f * s
-        val horizonY = 86f * s
+        val roadCx = 96f * u
+        val horizonY = 46f * u
         st.color = 0x5930D158
         st.alpha = (89 * hudAlpha) / 255
-        st.strokeWidth = 3f * s
-        cv.drawLine(roadCx - 28f * s, horizonY, roadCx - 122f * s, h - 18f * s, st)
-        cv.drawLine(roadCx + 28f * s, horizonY, roadCx + 122f * s, h - 18f * s, st)
+        st.strokeWidth = 2.5f * u
+        cv.drawLine(roadCx - 20f * u, horizonY, roadCx - 68f * u, h - 12f * u, st)
+        cv.drawLine(roadCx + 20f * u, horizonY, roadCx + 68f * u, h - 12f * u, st)
 
         st.color = 0xFFA7F3D0.toInt()
         st.alpha = hudAlpha
-        st.strokeWidth = 4f * s
+        st.strokeWidth = 3f * u
         for (k in 0..3) {
-            val y1 = horizonY + (h - 18f * s - horizonY) * (k * 0.25f + 0.06f)
-            val y2 = y1 + (h - 18f * s - horizonY) * 0.12f
+            val y1 = horizonY + (h - 12f * u - horizonY) * (k * 0.25f + 0.06f)
+            val y2 = y1 + (h - 12f * u - horizonY) * 0.12f
             cv.drawLine(roadCx, y1, roadCx, y2, st)
         }
 
         st.color = 0xFF30D158.toInt()
         st.alpha = hudAlpha
-        st.strokeWidth = 16f * s
+        st.strokeWidth = 10f * u
         val ax = roadCx
-        val ay = h * 0.52f
+        val ay = h * 0.55f
         path.reset()
-        path.moveTo(ax - 18f * s, ay + 58f * s)
-        path.lineTo(ax - 18f * s, ay - 10f * s)
-        path.quadTo(ax - 18f * s, ay - 38f * s, ax + 16f * s, ay - 38f * s)
-        path.lineTo(ax + 52f * s, ay - 38f * s)
+        path.moveTo(ax - 12f * u, ay + 40f * u)
+        path.lineTo(ax - 12f * u, ay - 6f * u)
+        path.quadTo(ax - 12f * u, ay - 26f * u, ax + 12f * u, ay - 26f * u)
+        path.lineTo(ax + 38f * u, ay - 26f * u)
         cv.drawPath(path, st)
         path.reset()
-        path.moveTo(ax + 28f * s, ay - 60f * s)
-        path.lineTo(ax + 56f * s, ay - 38f * s)
-        path.lineTo(ax + 28f * s, ay - 16f * s)
+        path.moveTo(ax + 20f * u, ay - 42f * u)
+        path.lineTo(ax + 42f * u, ay - 26f * u)
+        path.lineTo(ax + 20f * u, ay - 10f * u)
         cv.drawPath(path, st)
 
+        val hx = 186f * u
+        val hudMaxW = (divX - hx - 20f * u).coerceAtLeast(140f)
         tx.textAlign = Paint.Align.LEFT
         tx.color = 0xFF30D158.toInt()
         tx.alpha = hudAlpha
-        tx.textSize = 24f * s
+        tx.textSize = 17f * u
         tx.typeface = weight(600)
-        cv.drawText(if (Prefs.on(Prefs.HUD_ALWAYS)) "HUD 全程常驻" else "HUD 按车速动态提前", 350f * s, 52f * s, tx)
+        cv.drawText(fitText(tx, if (Prefs.on(Prefs.HUD_ALWAYS)) "HUD 全程常驻" else "HUD 按车速动态提前", hudMaxW), hx, 36f * u, tx)
 
         tx.color = 0xFFF5F5F7.toInt()
         tx.alpha = hudAlpha
-        tx.textSize = 64f * s
+        tx.textSize = 40f * u
         tx.typeface = weight(600)
-        cv.drawText("300 米", 350f * s, 130f * s, tx)
+        cv.drawText("300 米", hx, 84f * u, tx)
 
         tx.color = 0xFFA1A1AA.toInt()
         tx.alpha = hudAlpha
-        tx.textSize = 28f * s
+        tx.textSize = 19f * u
         tx.typeface = weight(500)
-        cv.drawText("右转进入 天河路", 350f * s, 182f * s, tx)
+        cv.drawText(fitText(tx, "右转进入 天河路", hudMaxW), hx, 114f * u, tx)
 
         if (Prefs.on(Prefs.COMPASS)) {
-            val bx = 350f * s
-            val by = 228f * s
-            val bw = 530f * s
-            val bh = 52f * s
+            val bx = hx
+            val by = 138f * u
+            val bw = (divX - hx - 22f * u).coerceAtLeast(220f * u)
+            val bh = 36f * u
             p.color = 0xFF1F222C.toInt()
             p.alpha = hudAlpha
             r.set(bx, by, bx + bw, by + bh)
-            cv.drawRoundRect(r, 14f * s, 14f * s, p)
+            cv.drawRoundRect(r, 10f * u, 10f * u, p)
             st.color = 0xFF323644.toInt()
             st.alpha = hudAlpha
-            st.strokeWidth = 2f * s
-            cv.drawRoundRect(r, 14f * s, 14f * s, st)
+            st.strokeWidth = 1.5f * u
+            cv.drawRoundRect(r, 10f * u, 10f * u, st)
 
-            val dirs = arrayOf("NW", "N", "NE", "E", "SE")
+            val dirs = DIRS
             tx.textAlign = Paint.Align.CENTER
-            tx.textSize = 19f * s
+            tx.textSize = 13.5f * u
             tx.typeface = weight(600)
             for (i in 0..16) {
-                val px = bx + 28f * s + i * (bw - 56f * s) / 16f
+                val px = bx + 20f * u + i * (bw - 40f * u) / 16f
                 val major = i % 4 == 0
                 p.color = if (major) 0xFFE5E7EB.toInt() else 0xFF5A5F72.toInt()
                 p.alpha = hudAlpha
-                cv.drawRect(px - 1f * s, by + (if (major) 6f else 14f) * s, px + 1f * s, by + (if (major) 20f else 22f) * s, p)
+                cv.drawRect(px - 0.8f * u, by + (if (major) 4f else 8f) * u, px + 0.8f * u, by + 13f * u, p)
                 if (major) {
                     tx.color = 0xFFE5E7EB.toInt()
                     tx.alpha = hudAlpha
-                    cv.drawText(dirs[i / 4], px, by + 42f * s, tx)
+                    cv.drawText(dirs[i / 4], px, by + 29f * u, tx)
                 }
             }
             p.color = 0xFF30D158.toInt()
             p.alpha = hudAlpha
             path.reset()
-            path.moveTo(bx + bw / 2f, by - 2f * s)
-            path.lineTo(bx + bw / 2f - 8f * s, by - 12f * s)
-            path.lineTo(bx + bw / 2f + 8f * s, by - 12f * s)
+            path.moveTo(bx + bw / 2f, by - 2f * u)
+            path.lineTo(bx + bw / 2f - 6f * u, by - 10f * u)
+            path.lineTo(bx + bw / 2f + 6f * u, by - 10f * u)
             path.close()
             cv.drawPath(path, p)
         }
 
         p.color = 0xFF2D303C.toInt()
         p.alpha = 255
-        cv.drawRect(986f * s, 32f * s, 988f * s, h - 32f * s, p)
+        cv.drawRect(divX, 20f * u, divX + 2f * u, h - 20f * u, p)
 
         val meterAlpha = if (Prefs.on(Prefs.METER_TRACK)) 255 else 72
-        val rx = 1046f * s
+        val rx = divX + 24f * u
+        val rightEdge = w - 24f * u
         tx.textAlign = Paint.Align.LEFT
         tx.color = 0xFFD1D5DB.toInt()
         tx.alpha = meterAlpha
-        tx.textSize = 24f * s
+        tx.textSize = 17f * u
         tx.typeface = weight(600)
         cv.drawText(
-            if (Prefs.on(Prefs.METER_NAME)) "CarPlay 音源 · 图标 #${Prefs[Prefs.METER_ICON]}" else "原厂爱趣听音源",
+            fitText(
+                tx,
+                if (Prefs.on(Prefs.METER_NAME)) "CarPlay 音源 · 图标 #${Prefs[Prefs.METER_ICON]}" else "原厂爱趣听音源",
+                (rightEdge - rx).coerceAtLeast(120f),
+            ),
             rx,
-            52f * s,
+            36f * u,
             tx,
         )
 
-        val bars = floatArrayOf(0.45f, 0.82f, 0.60f, 0.96f, 0.72f, 0.50f, 0.88f, 0.64f, 0.40f, 0.76f)
+        val bars = EQ_BARS
         for (i in bars.indices) {
-            val bh = bars[i] * 102f * s
-            val yTop = 204f * s - bh
-            p.shader = LinearGradient(0f, yTop, 0f, 204f * s, intArrayOf(0xFFFF6482.toInt(), 0xFFFA2D48.toInt(), 0xFF9F1239.toInt()), null, Shader.TileMode.CLAMP)
+            val bh = bars[i] * 74f * u
+            val yTop = 138f * u - bh
+            p.shader = eqShaders[i]
             p.alpha = meterAlpha
-            r.set(rx + i * 20f * s, yTop, rx + i * 20f * s + 12f * s, 204f * s)
-            cv.drawRoundRect(r, 6f * s, 6f * s, p)
+            r.set(rx + i * 13f * u, yTop, rx + i * 13f * u + 8f * u, 138f * u)
+            cv.drawRoundRect(r, 4f * u, 4f * u, p)
         }
         p.shader = null
 
-        val txX = rx + 236f * s
+        val txX = rx + 116f * u
+        val trackMaxW = (rightEdge - txX).coerceAtLeast(120f)
         val song = Car.title.ifEmpty { if (Prefs.on(Prefs.METER_LYRICS)) "刮风这天 我试过握着你手" else "晴天" }
         val singer = Car.artist.ifEmpty { "周杰伦" }
         tx.color = 0xFFF5F5F7.toInt()
         tx.alpha = meterAlpha
-        tx.textSize = 36f * s
+        tx.textSize = 26f * u
         tx.typeface = weight(600)
-        cv.drawText(song, txX, 130f * s, tx)
+        cv.drawText(fitText(tx, song, trackMaxW), txX, 82f * u, tx)
 
         tx.color = 0xFFA1A1AA.toInt()
         tx.alpha = meterAlpha
-        tx.textSize = 27f * s
+        tx.textSize = 19f * u
         tx.typeface = weight(500)
-        cv.drawText(singer, txX, 180f * s, tx)
+        cv.drawText(fitText(tx, singer, trackMaxW), txX, 112f * u, tx)
 
         tx.color = if (Prefs.on(Prefs.METER_NAME)) 0xFF30D158.toInt() else 0xFF6E6E73.toInt()
         tx.alpha = meterAlpha
-        tx.textSize = 22f * s
+        tx.textSize = 16f * u
         tx.typeface = weight(600)
         cv.drawText(
-            if (Prefs.on(Prefs.METER_NAME)) "专辑 · ${Car.album.ifEmpty { "叶惠美" }}（第三行已开启）" else "打开「仪表音源名」可解锁专辑行",
+            fitText(
+                tx,
+                if (Prefs.on(Prefs.METER_NAME)) "专辑 · ${Car.album.ifEmpty { "叶惠美" }}（第三行已开启）" else "打开「仪表音源名」可解锁专辑行",
+                trackMaxW,
+            ),
             txX,
-            226f * s,
+            140f * u,
             tx,
         )
 
+        val barW = (rightEdge - rx).coerceAtLeast(80f)
         p.color = 0xFF2D303C.toInt()
         p.alpha = meterAlpha
-        r.set(rx, 266f * s, rx + 920f * s, 274f * s)
-        cv.drawRoundRect(r, 4f * s, 4f * s, p)
+        r.set(rx, 164f * u, rx + barW, 170f * u)
+        cv.drawRoundRect(r, 3f * u, 3f * u, p)
         p.color = 0xFFF5F5F7.toInt()
         p.alpha = meterAlpha
-        r.set(rx, 266f * s, rx + 360f * s, 274f * s)
-        cv.drawRoundRect(r, 4f * s, 4f * s, p)
+        r.set(rx, 164f * u, rx + barW * 0.39f, 170f * u)
+        cv.drawRoundRect(r, 3f * u, 3f * u, p)
         cv.restore()
+    }
+
+    companion object {
+        private val DIRS = arrayOf("NW", "N", "NE", "E", "SE")
+        private val EQ_BARS = floatArrayOf(0.45f, 0.82f, 0.60f, 0.96f, 0.72f, 0.50f, 0.88f, 0.64f)
+        private val BG_COLORS = intArrayOf(0xFF0E1016.toInt(), 0xFF171A24.toInt(), 0xFF0E1016.toInt())
+        private val EQ_COLORS = intArrayOf(0xFFFF6482.toInt(), 0xFFFA2D48.toInt(), 0xFF9F1239.toInt())
     }
 }

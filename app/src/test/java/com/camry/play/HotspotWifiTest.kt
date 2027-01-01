@@ -175,6 +175,42 @@ class HotspotWifiTest {
         assertFalse("热点没起来，不能留着 started", Hotspot.started || Hotspot.up)
     }
 
+    /** 开机时系统自己已经在开 Wi-Fi（WIFI_STATE_ENABLING）：同样立刻放行蓝牙并提前准备，不白等。 */
+    @Test
+    fun enablingWifiAtBootPrewarmsAndStartsBluetooth() {
+        shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_ENABLING)
+        Hotspot.start(app)
+        settle()
+        assertTrue("系统 Wi-Fi 正在开，应立刻放行蓝牙并行握手", Hotspot.started)
+        assertEquals("", Hotspot.problem)
+        turn(WifiManager.WIFI_STATE_ENABLED)
+        assertTrue(Hotspot.problem.startsWith("root 通道用不了"))
+        assertFalse(Hotspot.started || Hotspot.up)
+    }
+
+    /** 有线连接期间拔线，不用再等系统报告 Wi-Fi 已开好。 */
+    @Test
+    fun prewarmsWhileWifiIsOpeningAfterEarlyCableRemoval() {
+        shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_DISABLED)
+        Wired.connecting = true
+        try {
+            Hotspot.start(app)
+            settle()
+            turn(WifiManager.WIFI_STATE_ENABLING)
+            assertFalse(Hotspot.started)
+            Wired.connecting = false
+            Hotspot.go()
+            settle()
+            assertTrue(Hotspot.started)
+            assertFalse(Hotspot.up)
+            assertEquals("", Hotspot.problem)
+            turn(WifiManager.WIFI_STATE_ENABLED)
+            assertTrue(Hotspot.problem.startsWith("root 通道用不了"))
+        } finally {
+            Wired.connecting = false
+        }
+    }
+
     /** 插着 iPhone 上电：系统 Wi-Fi 照样先开，热点等有线连完；那时 Wi-Fi 还没开好也不算失败。 */
     @Test
     fun waitsForTheWiredConnection() {

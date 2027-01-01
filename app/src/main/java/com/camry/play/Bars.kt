@@ -44,15 +44,17 @@ internal object Bars : ServiceConnection {
     @Volatile private var shown = -1
     private var bound = false
     @Volatile private var pkg = ""
+    private val queueLock = Any()
+    private var workerRunning = false
+    private var dirty = false
 
     /** 底栏要不要显示。主线程调，要在我们的界面在最上面的时候调（那时才认得出哪个画面是我们的）。 */
     fun bottom(context: Context, on: Boolean) {
         show = on
-        if (shown == (if (on) 1 else 0)) return
         val app = context.applicationContext
         pkg = app.packageName
         if (service != null) {
-            Thread({ push() }, "bars").start()
+            enqueue()
         } else if (!bound) {
             bound = try {
                 app.bindService(Intent(ACTION).setPackage(PACKAGE), this, Context.BIND_AUTO_CREATE)
@@ -65,7 +67,7 @@ internal object Bars : ServiceConnection {
 
     override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
         service = binder ?: return
-        Thread({ push() }, "bars").start()
+        enqueue()
     }
 
     override fun onServiceDisconnected(name: ComponentName?) {
@@ -75,13 +77,40 @@ internal object Bars : ServiceConnection {
         shown = -1
     }
 
+    /** 串行执行底栏更新，合并连续切换，杜绝多线程乱序覆盖 shown。 */
+    private fun enqueue() {
+        synchronized(queueLock) {
+            if (workerRunning) {
+                // 上一次写入可能还没返回，即使和 shown 相同也要重新核对。
+                dirty = true
+                return
+            }
+            if (shown == (if (show) 1 else 0)) return
+            workerRunning = true
+        }
+        Thread({
+            while (true) {
+                push()
+                synchronized(queueLock) {
+                    if (!dirty) {
+                        workerRunning = false
+                        return@Thread
+                    }
+                    dirty = false
+                }
+            }
+        }, "bars").apply { isDaemon = true }.start()
+    }
+
     private fun push() {
         val s = service ?: return
         val want = if (show) 1 else 0
+        if (shown == want) return
         try {
             // 界面刚到前台时，车机那边可能还没把我们的画面换到最上面：等一下再找，最多等一秒半
             var problem: String? = null
             for (i in 0 until 6) {
+                if ((if (show) 1 else 0) != want) return
                 problem = set(pkg, want) { code, fill, read -> call(s, code, fill, read) }
                 if (problem != NOT_ON_TOP) break
                 Thread.sleep(300)

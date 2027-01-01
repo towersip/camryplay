@@ -16,6 +16,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 手机局域网/热点传包升级服务（端口 8990，独立于只读调试页 Share 8989）。
@@ -27,14 +28,17 @@ object UpdateUploadServer {
     private const val MAX_APK_BYTES = 64L * 1024L * 1024L
     private const val HEADER_LIMIT = 8192
 
-    @Volatile
-    private var server: ServerSocket? = null
+    private const val MAX_CLIENTS = 8
 
-    @Volatile
-    private var onUploaded: ((File, VerifiedApk) -> Unit)? = null
+    private class Session(val server: ServerSocket, val onReceived: (File, VerifiedApk) -> Unit) {
+        val uploading = AtomicBoolean(false)
+        // 和 current 一起在 UpdateUploadServer 的锁里维护，防止 stop 漏掉刚 accept 的连接。
+        val clients = HashSet<Socket>()
+    }
 
-    val running: Boolean get() = server != null
-    val port: Int get() = server?.localPort ?: 0
+    @Volatile private var current: Session? = null
+    val running: Boolean get() = current != null
+    val port: Int get() = current?.server?.localPort ?: 0
 
     @Synchronized
     fun start(
@@ -57,9 +61,9 @@ object UpdateUploadServer {
             Logs.warn("传包升级服务起不来：${e.message}")
             return false
         }
-        server = sock
-        onUploaded = onReceived
-        Thread({ serve(app, sock, html) }, "update-upload").apply {
+        val session = Session(sock, onReceived)
+        current = session
+        Thread({ serve(app, session, html) }, "update-upload").apply {
             isDaemon = true
             start()
         }
@@ -69,10 +73,11 @@ object UpdateUploadServer {
 
     @Synchronized
     fun stop() {
-        val s = server ?: return
-        server = null
-        onUploaded = null
-        runCatching { s.close() }
+        val session = current ?: return
+        current = null
+        runCatching { session.server.close() }
+        for (client in session.clients) runCatching { client.close() }
+        session.clients.clear()
         Logs.core("手机传包升级服务已关")
     }
 
@@ -98,22 +103,43 @@ object UpdateUploadServer {
         return out
     }
 
-    private fun serve(app: Context, sock: ServerSocket, html: ByteArray) {
+    private fun serve(app: Context, session: Session, html: ByteArray) {
+        val sock = session.server
         while (!sock.isClosed) {
-            try {
-                sock.accept().use { c ->
-                    c.soTimeout = 30_000
-                    handle(app, c, html)
-                }
+            val client = try {
+                sock.accept()
             } catch (_: Exception) {
-                // 服务关闭或单个客户端中断
+                break
+            }
+            val accepted = synchronized(this) {
+                current === session && session.clients.size < MAX_CLIENTS && session.clients.add(client)
+            }
+            if (!accepted) {
+                runCatching { client.close() }
+                continue
+            }
+            // 每条客户端连接独立处理：浏览器空闲预连接不会阻塞后续上传请求
+            Thread({
+                try {
+                    client.use { c ->
+                        c.soTimeout = 5_000
+                        handle(app, session, c, html)
+                    }
+                } catch (_: Exception) {
+                    // 服务关闭或单个客户端中断
+                } finally {
+                    synchronized(this) { session.clients.remove(client) }
+                }
+            }, "update-upload-client").apply {
+                isDaemon = true
+                start()
             }
         }
     }
 
     private data class Request(val method: String, val path: String, val headers: Map<String, String>)
 
-    private fun handle(app: Context, socket: Socket, html: ByteArray) {
+    private fun handle(app: Context, session: Session, socket: Socket, html: ByteArray) {
         val input = BufferedInputStream(socket.getInputStream(), 65536)
         val out = socket.getOutputStream()
         val req = readRequest(input) ?: return
@@ -129,28 +155,35 @@ object UpdateUploadServer {
                     .toString()
                 send(out, "200 OK", "application/json; charset=utf-8", info.toByteArray())
             }
-            req.method == "POST" && path == "/upload" ->
-                handleUpload(app, req, input, out)
+            req.method == "POST" && path == "/upload" -> {
+                socket.soTimeout = 30_000
+                handleUpload(app, session, req, input, out)
+            }
             else ->
                 send(out, "404 Not Found", "text/plain; charset=utf-8", "没有这个地址".toByteArray())
         }
         out.flush()
     }
 
-    private fun handleUpload(app: Context, req: Request, input: InputStream, out: OutputStream) {
-        val length = req.headers["content-length"]?.toLongOrNull()
-        if (length == null || length <= 0L || length > MAX_APK_BYTES) {
-            sendJsonError(out, "400 Bad Request", "文件大小无效（限制 64 MB 以内）")
+    private fun handleUpload(app: Context, session: Session, req: Request, input: InputStream, out: OutputStream) {
+        if (current !== session) return
+        if (!session.uploading.compareAndSet(false, true)) {
+            sendJsonError(out, "409 Conflict", "已有安装包正在上传，请稍候")
             return
         }
-        val rawName = req.headers["x-file-name"]?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        }
-        val safeName = UpdateCatalog.sanitizeFileName(rawName)
-            ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
-            ?: "CamryPlay-upload.apk"
         var dir: File? = null
         try {
+            val length = req.headers["content-length"]?.toLongOrNull()
+            if (length == null || length <= 0L || length > MAX_APK_BYTES) {
+                sendJsonError(out, "400 Bad Request", "文件大小无效（限制 64 MB 以内）")
+                return
+            }
+            val rawName = req.headers["x-file-name"]?.let {
+                runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+            }
+            val safeName = UpdateCatalog.sanitizeFileName(rawName)
+                ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+                ?: "CamryPlay-upload.apk"
             dir = UpdateDownloadCache.begin(app)
             val apkFile = File(dir, safeName)
             apkFile.outputStream().use { fos ->
@@ -164,6 +197,7 @@ object UpdateUploadServer {
                     remaining -= n
                 }
             }
+            if (current !== session) return
             val verified = UpdateInstaller.verifyApk(app, apkFile)
             val body = JSONObject()
                 .put("ok", true)
@@ -173,12 +207,22 @@ object UpdateUploadServer {
                 .put("message", "安装包已接收并通过签名校验，请在车机屏幕确认安装")
                 .toString()
             send(out, "200 OK", "application/json; charset=utf-8", body.toByteArray())
+            out.flush()
+            // 验包时弹窗可能已经关闭、重开。只有本轮仍有效时才能接管文件并停服。
+            synchronized(this) {
+                if (current !== session) return
+                stop()
+            }
             Logs.ok("已通过手机热点收到安装包：${apkFile.name} (${verified.versionName})")
-            onUploaded?.invoke(dir, verified)
+            session.onReceived(dir, verified)
+            dir = null
         } catch (e: Exception) {
-            dir?.let { UpdateDownloadCache.release(it, delete = true) }
+            if (current !== session) return
             Logs.warn("手机上传安装包被拒绝：${e.message}")
             sendJsonError(out, "400 Bad Request", e.message ?: "安装包校验失败")
+        } finally {
+            dir?.let { UpdateDownloadCache.release(it, delete = true) }
+            session.uploading.set(false)
         }
     }
 

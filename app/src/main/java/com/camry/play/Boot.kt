@@ -25,25 +25,31 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class Boot : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != RESUME && intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        // 同一次上电的另一条通知：已经打开过了，用户可能已经自己切走，不再抢回来
-        if (since() in 0 until SAME_MS) return
+        val action = intent.action
+        if (action != RESUME && action != Intent.ACTION_BOOT_COMPLETED) return
+        // 同一次上电的另一条配对通知（BOOT_COMPLETED + RESUME）在 60 秒内去重；
+        // 若是短时熄火再上电收到同一种通知（且超过 5 秒防抖），按新一次上电放行
+        val elapsed = since()
+        if (elapsed in 0 until (if (action == openedAction) REPEAT_MS else SAME_MS)) return
+        val cycle = ++generation
         openedAt = SystemClock.elapsedRealtime()
+        openedAction = action
+        Startup.mark("收到上电通知")
         home = false
         val app = context.applicationContext
         Wired.check(app)
         val main = Handler(Looper.getMainLooper())
         // 开关在「调试」页上：不带那一页的安装包里它关不掉，所以不认
-        if (BuildConfig.DEBUG_PAGE && Prefs.on(Prefs.BOOT_ADB)) main.postDelayed(::openAdb, ADB_MS)
+        if (BuildConfig.DEBUG_PAGE && Prefs.on(Prefs.BOOT_ADB)) main.postDelayed({ if (generation == cycle) openAdb() }, ADB_MS)
         var done = false        // 只在主线程上动
         fun go(how: String) {
-            if (done) return
+            if (done || generation != cycle) return
             done = true
             if (!Video.front) open(app, "车机上电，自动打开（${intent.action?.substringAfterLast('.')}，$how）")
         }
         FlowPage.hold { main.post { go("挡住了原厂桌面") } }
         main.postDelayed({ go("没挡住原厂桌面") }, AFTER_HOME_MS)
-        main.postDelayed({ FlowPage.release() }, HOLD_MS)
+        main.postDelayed({ if (generation == cycle) FlowPage.release() }, HOLD_MS)
     }
 
     companion object {
@@ -64,17 +70,23 @@ class Boot : BroadcastReceiver() {
             }, "adb").start()
         }
 
-        /** 两条通知隔这么久以内算同一次上电。 */
+        /** 两条配对通知隔这么久以内算同一次上电。 */
         private const val SAME_MS = 60_000L
+
+        /** 同一种通知的短时防抖窗口：超过后视为短时熄火再上电，照常自启。 */
+        private const val REPEAT_MS = 5_000L
 
         /** 没挡住原厂桌面的话，收到上电通知后等这么久再打开界面，让它先出来。 */
         internal const val AFTER_HOME_MS = 1_300L
 
-        /** 挡这么久就还原，这期间按桌面键没有反应。大部分时间警告画面还在。 */
-        internal const val HOLD_MS = 4_000L
+        /** 挡这么久就还原，这期间按桌面键没有反应。覆盖开机警告画面自动消失的窗口。 */
+        internal const val HOLD_MS = 6_500L
 
         /** 桌面万一来得比我们晚，还是会盖上来。过了这段时间桌面再出来，就是用户按的。 */
-        private const val HOME_MS = 10_000L
+        internal const val HOME_MS = 15_000L
+
+        /** 开机后这段时间内若在后台连上了 CarPlay，允许主动切回前台投屏。 */
+        private const val BOOT_CAST_MS = 30_000L
         /** 去掉末尾空格，同时匹配燃油 819B（MM_07_02_01）和混动 813B（MM_07_02_01_813）。 */
         private const val HOME = "ceam.home/.screens.screen.MM_07_02_01"
 
@@ -85,6 +97,13 @@ class Boot : BroadcastReceiver() {
         @Volatile
         private var openedAt = 0L
 
+        /** 上一次触发自启的广播动作，用于区分同一次上电的配对广播与短时熄火再上电。 */
+        @Volatile
+        private var openedAction = ""
+
+        /** 同一进程短时再次上电，上一轮排队的任务随即失效。只在主线程递增。 */
+        @Volatile private var generation = 0L
+
         /** 每次上电只回来一次。 */
         @Volatile
         private var home = false
@@ -94,19 +113,23 @@ class Boot : BroadcastReceiver() {
 
         private fun since() = if (openedAt == 0L) -1 else SystemClock.elapsedRealtime() - openedAt
 
+        /** 是否仍处于开机自启后的首连窗口期。 */
+        internal fun booting(): Boolean = since() in 0 until BOOT_CAST_MS
+
         /** 界面被盖住了。刚上电时看一眼是谁盖的；平时什么都不做。在主线程调。 */
         fun left(context: Context) {
             if (since() !in 0 until HOME_MS || home) return
             val app = context.applicationContext
-            Thread({ look(app, 600) }, "boot").start()
+            val cycle = generation
+            Thread({ look(app, 600, cycle) }, "boot").start()
         }
 
         /** 只有原厂桌面自己启动才回来。马上看一次，页面切换要一点时间，一共看三次。上电后弹的 4G 激活页归 [SimPage] 管。 */
-        internal fun look(app: Context, wait: Long) {
+        internal fun look(app: Context, wait: Long, cycle: Long = generation) {
             for (i in 0 until 3) {
                 if (i > 0) Thread.sleep(wait)
-                if (Video.front || home) return
-                if (showing(HOME)) {
+                if (cycle != generation || Video.front || home) return
+                if (showing(HOME) && cycle == generation) {
                     home = true
                     return open(app, "原厂桌面启动时盖住了我们，回到前台")
                 }

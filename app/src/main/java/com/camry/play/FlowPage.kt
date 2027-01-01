@@ -44,6 +44,8 @@ internal object FlowPage : ServiceConnection {
     internal const val US = 2
 
     @Volatile private var manager: IBinder? = null
+    // 主线程只拿状态锁。writeHomes 在另一把锁下串行调用 Binder。
+    private val holdLock = Any()
     @Volatile private var holding = false
     private var held: (() -> Unit)? = null      // 挡好了告诉谁。在锁里动
     private var now = -1        // 现在写着哪一种，-1 是不知道。只在车机线程上动
@@ -87,36 +89,68 @@ internal object FlowPage : ServiceConnection {
      * 要抢在它前面写好（大约有 1 秒），所以不排车机线程的队，那边刚上电时要加载先锋的库。写好了调 [then]，在别的线程上；没写成不调。
      */
     fun hold(then: () -> Unit) {
-        synchronized(this) { held = then }
-        holding = true
+        synchronized(holdLock) {
+            holding = true
+            held = then
+        }
         if (manager != null) homes()
     }
 
     /** 还原桌面那条。 */
     fun release() {
-        if (!holding) return
-        holding = false
+        synchronized(holdLock) {
+            if (!holding) return
+            holding = false
+            held = null
+        }
         homes()
     }
 
-    /** 连上时也写一次：上次没来得及还原就没了的话，在这里还原。 */
-    private fun homes() = Thread({ writeHomes() }, "home").start()
+    /** 连上时也写一次：上次没来得及还原就没了的话，在这里还原。开机早期 OURS 还没登记时短暂重试，尽量抢在原厂桌面之前挡住。 */
+    private fun homes() = Thread({
+        for (i in 0 until HOLD_TRIES) {
+            val last = i == HOLD_TRIES - 1
+            if (writeHomes(warn = last) || !holding || manager == null) return@Thread
+            try {
+                Thread.sleep(HOLD_RETRY_MS)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+        }
+    }, "home").apply { isDaemon = true }.start()
 
     @Synchronized
-    internal fun writeHomes() {
-        val to = manager ?: return
-        val hold = holding
+    internal fun writeHomes(warn: Boolean = true): Boolean {
+        val to = manager ?: return true
+        val hold: Boolean
+        val callback: (() -> Unit)?
+        synchronized(holdLock) {
+            hold = holding
+            callback = held
+        }
         try {
-            for (h in HOMES) if (!write(to, h, if (hold) NOTHING else STOCK)) return Logs.warn("原厂的页面表里没有我们那一页，挡不住桌面")
-            if (!hold) return
-            held?.invoke()
-            held = null
+            for (h in HOMES) if (!write(to, h, if (hold) NOTHING else STOCK)) {
+                if (warn) Logs.warn("原厂的页面表里没有我们那一页，挡不住桌面")
+                return false
+            }
+            if (!hold || callback == null) return true
+            synchronized(holdLock) {
+                if (held !== callback || manager !== to) return true
+                held = null
+            }
+            callback()
+            return true
         } catch (e: RemoteException) {
             Logs.warn("改不了原厂桌面那一条：$e")
+            return true
         } catch (e: RuntimeException) {
             Logs.warn("改不了原厂桌面那一条：$e")
+            return true
         }
     }
+
+    private const val HOLD_TRIES = 8
+    private const val HOLD_RETRY_MS = 120L
 
     /** 打开原厂的蓝牙设置。 */
     fun bluetooth() = Car.onSource {

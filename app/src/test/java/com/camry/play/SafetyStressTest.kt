@@ -616,4 +616,187 @@ class SafetyStressTest {
         tlCtrl.pause().stop().destroy()
         Session.end()
     }
+
+    /** 7) 界面缩放大小（小 / 中 / 大）联动本应用界面即时重绘，且投屏中修改延迟至退回应用再重绘防掉帧。 */
+    @Test
+    fun uiSizeScalesAppUiAndDefersRebuildDuringProjection() {
+        Prefs.init(RuntimeEnvironment.getApplication())
+        Prefs[Prefs.UI_SIZE] = 2
+        val controller = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(Intent.ACTION_MAIN).putExtra("demo", "ok").putExtra("page", 2),
+        ).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+
+        val shellField = MainActivity::class.java.getDeclaredField("shell").apply { isAccessible = true }
+        val dirtyField = MainActivity::class.java.getDeclaredField("themeDirty").apply { isAccessible = true }
+        val titleField = MainActivity::class.java.getDeclaredField("title").apply { isAccessible = true }
+        try {
+            val midShell = shellField.get(a)
+            val midSize = (titleField.get(a) as TextView).textSize
+
+            // 在应用内切到「大」：立即重绘并放大字号
+            Prefs[Prefs.UI_SIZE] = 3
+            main.idle()
+            val largeShell = shellField.get(a)
+            val largeSize = (titleField.get(a) as TextView).textSize
+            assertTrue("切到大号应立即重建界面", largeShell !== midShell)
+            assertTrue("大号字号 ($largeSize) 必须大于中号 ($midSize)", largeSize > midSize)
+
+            // 切到「小」：立即缩小字号
+            Prefs[Prefs.UI_SIZE] = 1
+            main.idle()
+            val smallSize = (titleField.get(a) as TextView).textSize
+            assertTrue("小号字号 ($smallSize) 必须小于中号 ($midSize)", smallSize < midSize)
+
+            // 投屏中（例如通过快捷面板）修改界面大小：不应立即重建 shell，退回应用后生效
+            a.showProjection()
+            val projShell = shellField.get(a)
+            Prefs[Prefs.UI_SIZE] = 3
+            main.idle()
+            assertTrue("投屏中修改界面大小应延迟重建", dirtyField.getBoolean(a))
+            assertTrue("投屏中不应重建 shell", shellField.get(a) === projShell)
+
+            a.hideProjection()
+            main.idle()
+            assertFalse("退回应用后应清除挂起标记", dirtyField.getBoolean(a))
+            assertTrue("退回应用后应按新尺寸重绘", shellField.get(a) !== projShell)
+            assertEquals(largeSize, (titleField.get(a) as TextView).textSize, 0.01f)
+        } finally {
+            Prefs[Prefs.UI_SIZE] = 2
+            controller.pause().stop().destroy()
+            Session.end()
+        }
+    }
+
+    /** 10) 后台连上 CarPlay 后回前台自动切入投屏；切投屏时即使有挂起主题也不触发多余整屏重建。 */
+    @Test
+    fun backgroundConnectedCarPlayAutoShowsOnResumeAndShowProjectionSkipsRebuild() {
+        Prefs.init(RuntimeEnvironment.getApplication())
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+
+        val projField = MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }
+        val shellField = MainActivity::class.java.getDeclaredField("shell").apply { isAccessible = true }
+        val dirtyField = MainActivity::class.java.getDeclaredField("themeDirty").apply { isAccessible = true }
+        fun projActive(): Boolean = (projField.get(a) as Projection).active
+
+        // 应用退到后台（例如开机被安全警告或原厂桌面盖住），期间 CarPlay 连上
+        controller.pause()
+        assertFalse(Video.front)
+        Session.begin("iPhone 16 Pro", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 300L)
+        main.idle()
+        assertFalse("在后台时暂不切投屏", projActive())
+
+        // 回到前台：必须自动切入投屏，不再卡在首页
+        controller.resume()
+        main.idle()
+        assertTrue("后台连上后回到前台应自动进入投屏画面", projActive())
+
+        // 用户主动离开投屏后切后台再回来，保持用户停留在应用界面
+        a.hideProjection()
+        controller.pause()
+        controller.resume()
+        main.idle()
+        assertFalse("用户主动离开投屏后不应强行拉回", projActive())
+
+        // 若有挂起的 themeDirty 且存在弹窗，进入投屏时 closeOverlay() 不得触发多余的 shell 重建
+        a.openOverlay(::updateSheet)
+        dirtyField.setBoolean(a, true)
+        val shellBefore = shellField.get(a)
+        a.showProjection()
+        main.idle()
+        assertTrue(projActive())
+        assertTrue("切投屏时不应重建即将隐藏的 shell", shellField.get(a) === shellBefore)
+        assertTrue("挂起的 themeDirty 应留到退出投屏再应用", dirtyField.getBoolean(a))
+
+        controller.pause().stop().destroy()
+        Session.end()
+    }
+
+    /** 11) 首页与默认顶栏复用缓存、离线壁纸/英雄卡渲染缓存与主题切换失效验证。 */
+    @Test
+    fun homeTabAndCanvasCachesReuseAcrossSwitchesAndInvalidateOnThemeChange() {
+        Prefs.init(RuntimeEnvironment.getApplication())
+        Prefs[Prefs.APPEARANCE] = 2
+        Prefs[Prefs.FPS] = 0
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+
+        val homeField = MainActivity::class.java.getDeclaredField("cachedHomeBody").apply { isAccessible = true }
+        val actionsField = MainActivity::class.java.getDeclaredField("cachedDefaultActions").apply { isAccessible = true }
+
+        val homeFirst = homeField.get(a)
+        assertTrue("首屏应缓存首页视图", homeFirst != null)
+
+        // 切换到导航页、媒体页：默认右上角操作栏只构建一次并复用
+        a.show(3)
+        main.idle()
+        val actionsFirst = actionsField.get(a)
+        assertTrue("二级页应缓存默认顶栏控件", actionsFirst != null)
+
+        a.show(4)
+        main.idle()
+        assertTrue("连续切换二级页应复用同一套默认顶栏", actionsField.get(a) === actionsFirst)
+
+        // 在后台修改设置后切回首页：首页实例复用，不销毁重建
+        Prefs[Prefs.FPS] = 1
+        a.show(0)
+        main.idle()
+        assertTrue("切回首页应直接复用 cachedHomeBody", homeField.get(a) === homeFirst)
+
+        // 切换昼夜外观：重建整屏后旧缓存必须失效并重新生成
+        Prefs[Prefs.APPEARANCE] = 1
+        main.idle()
+        assertTrue("切换主题后应生成新的首页视图", homeField.get(a) !== homeFirst)
+        assertTrue("切换主题后旧顶栏缓存应清空", actionsField.get(a) == null)
+
+        // 离线缓存画布视图（壁纸、英雄车头、徽标、昼夜图标、仪表预览、Dock 顶栏）在白天/黑夜重复绘制无异常且缓存复用
+        val wp = com.camry.play.ui.CarPlayWallpaperView(a)
+        val hero = com.camry.play.ui.HeroCarView(a)
+        val badge = com.camry.play.ui.SquircleBadge(a, com.camry.play.ui.SquircleBadge.CARPLAY_OK)
+        val look = com.camry.play.ui.LookModeIcon(a)
+        val cluster = com.camry.play.ui.ClusterPreviewView(a)
+        val dockHead = com.camry.play.ui.DockHeaderView(a)
+
+        val bmp = android.graphics.Bitmap.createBitmap(400, 240, android.graphics.Bitmap.Config.ARGB_8888)
+        val cv = android.graphics.Canvas(bmp)
+        wp.layout(0, 0, 400, 240)
+        hero.layout(0, 0, 320, 200)
+        badge.layout(0, 0, 64, 64)
+        look.layout(0, 0, 24, 24)
+        cluster.layout(0, 0, 400, 180)
+        for (night in booleanArrayOf(false, true)) {
+            Theme.c = if (night) Theme.night else Theme.day
+            wp.draw(cv)
+            wp.draw(cv)
+            hero.draw(cv)
+            hero.draw(cv)
+            badge.draw(cv)
+            badge.draw(cv)
+            look.draw(cv)
+            look.draw(cv)
+            cluster.draw(cv)
+            dockHead.refresh()
+            dockHead.refresh()
+        }
+        val heroCacheField = com.camry.play.ui.HeroCarView::class.java.getDeclaredField("cache").apply { isAccessible = true }
+        assertTrue("HeroCarView 渲染后应持有离线位图缓存", heroCacheField.get(hero) != null)
+        // 离开窗口时主动释放离线位图引用
+        val detach = android.view.View::class.java.getDeclaredMethod("onDetachedFromWindow").apply { isAccessible = true }
+        detach.invoke(hero)
+        assertTrue("HeroCarView 离屏后应释放离线位图引用", heroCacheField.get(hero) == null)
+        bmp.recycle()
+
+        Prefs[Prefs.FPS] = 0
+        controller.pause().stop().destroy()
+        Session.end()
+    }
 }

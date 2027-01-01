@@ -23,7 +23,7 @@ fun debugPage(a: MainActivity): Page {
     }
     val rightBar = a.row(10)
     rightBar.add(tabs)
-    rightBar.add(a.btn("日志", R.drawable.ic_log) { a.show(MainActivity.LOG_PAGE) }, WRAP, 48)
+    rightBar.addZ(a.btn("日志", R.drawable.ic_log) { a.show(MainActivity.LOG_PAGE) }, WRAP, 52)
     val body = when (a.debugTab) {
         1 -> hudTab(a)
         2 -> musicTab(a)
@@ -55,8 +55,8 @@ private fun statusTab(a: MainActivity): View {
             if (i > from) col.line()
             val r = a.row(12)
             dots[i] = r.add(View(a), 11, 11)
-            r.add(a.label(Probes.all[i].name, 21, c.tx, 500))
-            values[i] = r.add(a.label("", 19, c.mu), 0, WRAP, 1f)
+            r.add(a.label(Probes.all[i].name, 22, c.tx, 500))
+            values[i] = r.add(a.label("", 20, c.mu), 0, WRAP, 1f)
             values[i]!!.gravity = Gravity.END
             col.add(r, MATCH, 56)
         }
@@ -65,8 +65,8 @@ private fun statusTab(a: MainActivity): View {
     body.add(cols, MATCH, WRAP)
     // 紧挨在「打开 adb」按钮上面：一个是现在开，一个是每次上电开
     val adbCard = a.col().cardSurface()
-    adbCard.setting("开机 adb", "上电 15 秒后 USB 口连电脑，不能接 U 盘；需开机自启", a.toggle(Prefs.BOOT_ADB), true, h = 66)
-    body.add(adbCard, MATCH, WRAP, mt = 14)
+    adbCard.setting("开机 adb", "上电 15 秒后 USB 口连电脑，不能接 U 盘；需开机自启", a.toggle(Prefs.BOOT_ADB), true, h = 72)
+    body.add(adbCard, MATCH, WRAP, mt = 12)
     body.space()
     val foot = a.row()
     val summary = foot.add(a.label("", 20, c.mu, 500), 0, WRAP, 1f)
@@ -256,7 +256,7 @@ private fun hudTab(a: MainActivity): View {
     acts.add(a.btn("清除") { Car.clearTurn { if (right.isAttachedToWindow) sent(it, true) } }, WRAP, 68).setPadding(a.dp(32), 0, a.dp(32), 0)
     left.add(acts, MATCH, WRAP, mt = 24)
 
-    val body = a.row(64, Gravity.FILL_VERTICAL)
+    val body = a.row(48, Gravity.FILL_VERTICAL)
     body.add(left, 500, MATCH)
     body.add(right, 0, MATCH, 1f)
     return body
@@ -376,7 +376,7 @@ private fun musicTab(a: MainActivity): View {
     }
 
     val onKey = Runnable { show() }
-    val body = a.row(64, Gravity.FILL_VERTICAL)
+    val body = a.row(48, Gravity.FILL_VERTICAL)
     body.add(left, 500, MATCH)
     body.add(right, 0, MATCH, 1f)
     body.whileAttached({ Car.onKey = onKey; show() }, {

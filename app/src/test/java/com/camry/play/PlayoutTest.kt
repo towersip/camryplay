@@ -61,6 +61,17 @@ class PlayoutTest {
     }
 
     @Test
+    fun delayedUnderrunCounterDoesNotPadHealthyAudioTwice() {
+        val p = Playout(rate, target)
+        p.before(0, 0)
+        p.wrote(target)
+        assertEquals(target, p.before(target.toLong(), 0))
+        p.wrote(target + packet)
+        assertEquals(0, p.before(target.toLong(), 1))
+        assertEquals(1, p.gaps)
+    }
+
+    @Test
     fun steadyStreamIsLeftAlone() {
         val p = Playout(rate, target)
         val d = Device(target * 3)

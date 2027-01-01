@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Looper
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,10 +12,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** 禁用腾讯语音、爱趣听、车机微信：默认不动，只在用户拨了才动，各管各的，没弄成就拨回去。 */
 @RunWith(RobolectricTestRunner::class)
@@ -85,6 +89,40 @@ class StockTest {
         assertTrue(Prefs.on(Prefs.NO_SPEECH))
         assertFalse(Prefs.on(Prefs.NO_FLOW))
         assertTrue(ran.isEmpty())
+    }
+
+    @Test
+    fun startupReadDoesNotOverwriteASwitchChangedWhilePmIsBusy() {
+        system(wechat, true)
+        val applyCommand = Stock.root
+        val started = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        Stock.root = { cmd ->
+            started.countDown()
+            resume.await(5, TimeUnit.SECONDS)
+            try { applyCommand(cmd) } finally { finished.countDown() }
+        }
+        // create 后暂不挂载窗口，启动查询的 root.post 尚未执行。
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            Prefs[Prefs.NO_SPEECH] = 1
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            controller.start().resume().visible()
+            for (i in 1..300) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (Prefs.on(Prefs.NO_WECHAT)) break
+                Thread.sleep(10)
+            }
+            assertTrue("未动过的开关仍应从系统同步", Prefs.on(Prefs.NO_WECHAT))
+            assertTrue("系统查询时语音仍启用，不能覆盖用户刚刚请求的停用", Prefs.on(Prefs.NO_SPEECH))
+        } finally {
+            resume.countDown()
+            finished.await(3, TimeUnit.SECONDS)
+            controller.pause().stop().destroy()
+        }
+        assertTrue(Stock.SPEECH.isDisabled(app))
+        assertEquals(listOf("pm disable-user --user 0 $speech"), ran)
     }
 
     @Test

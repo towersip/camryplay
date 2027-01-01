@@ -22,6 +22,9 @@ internal enum class Stock(val pref: Pref, private val label: String, private val
         Prefs[pref] = if (disabled(context)) 1 else 0
     }
 
+    /** 后台线程安全查询当前系统是否已禁用，不触发 Prefs 回调。 */
+    internal fun isDisabled(context: Context): Boolean = disabled(context)
+
     /** 开关动了。[failed] 在主线程上告诉界面：没弄成，开关已经拨回去了，要重画。 */
     fun sync(context: Context, failed: () -> Unit) {
         val app = context.applicationContext
@@ -71,8 +74,12 @@ internal object SimPage {
         "for t in iptables ip6tables; do \$t -w -C $RULE || \$t -w -I $RULE || exit 1; done"
     internal const val SHOW = "for t in iptables ip6tables; do \$t -w -D $RULE; done; ! grep -q '^<map><int' $FILE || rm $FILE"
 
-    fun start() {
-        if (Prefs.on(Prefs.NO_SIM_PAGE)) Thread({ apply() }, "simpage").start()
+    fun start(delayMs: Long = 0L) {
+        if (!Prefs.on(Prefs.NO_SIM_PAGE)) return
+        val go = Runnable {
+            if (Prefs.on(Prefs.NO_SIM_PAGE)) Thread({ apply() }, "simpage").apply { isDaemon = true }.start()
+        }
+        if (delayMs > 0L) Handler(Looper.getMainLooper()).postDelayed(go, delayMs) else go.run()
     }
 
     /** 这一次是我们自己把开关拨回去的，不用再执行。只在主线程上用。 */

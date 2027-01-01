@@ -107,15 +107,18 @@ object UpdateStore {
             .apply()
     }
 
+    internal fun hasAvailable(context: Context) = prefs(context).contains(KEY_AVAIL_VERSION)
+
     fun loadAvailable(
         context: Context,
         installedVersionCode: Long = BuildConfig.VERSION_CODE.toLong(),
         installedVersion: String = BuildConfig.VERSION_NAME,
+        clearInvalid: Boolean = true,
     ): UpdateRelease? {
         val sp = prefs(context)
         val storedChannel = UpdateChannel.fromApiName(sp.getString(KEY_AVAIL_CHANNEL, null))
         if (storedChannel != channel(context)) {
-            clearAvailable(context)
+            if (clearInvalid) clearAvailable(context)
             return null
         }
         val version = sp.getString(KEY_AVAIL_VERSION, null) ?: return null
@@ -123,7 +126,7 @@ object UpdateStore {
         val apkUrl = sp.getString(KEY_AVAIL_URL, null) ?: return null
         val versionCode = sp.getLong(KEY_AVAIL_CODE, 0L)
         if (!UpdateVersion.isNewer(versionCode, version, installedVersionCode, installedVersion)) {
-            clearAvailable(context)
+            if (clearInvalid) clearAvailable(context)
             return null
         }
         return UpdateRelease(

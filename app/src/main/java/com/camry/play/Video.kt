@@ -2,6 +2,7 @@ package com.camry.play
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -71,6 +72,8 @@ object Video {
     private var reviveAt = 0L
     @Volatile
     private var recovering: MediaCodec? = null
+    @Volatile
+    private var rxPrioThread: Thread? = null
 
     /** 我们的界面是不是在前台。出错时的日志和 [Boot] 用。 */
     @Volatile
@@ -88,10 +91,12 @@ object Video {
     fun begin() {
         first = false
         sets = null
+        rxPrioThread = null
     }
 
     /** 界面的 Surface 有了，或者没了（null）。在主线程调。 */
     fun surface(s: Surface?) {
+        if (s != null) Startup.mark("画面窗口就绪")
         val old: MediaCodec?
         val mine: Int
         val since = SystemClock.uptimeMillis() - failedAt
@@ -117,6 +122,7 @@ object Video {
 
     /** 让解码器一直在，直到这个 Surface 没了：出错就重建。 */
     private fun keep(s: Surface, mine: Int) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         var fails = 0
         try {
             while (true) {
@@ -199,6 +205,7 @@ object Video {
                 drawing = true
                 c.releaseOutputBuffer(i, true)
                 frames++
+                if (frames == 1) Startup.firstFrame()
                 if (back && frames == 1) host?.log("切回后 ${SystemClock.uptimeMillis() - began} 毫秒出画面，补要了 $asks 次关键帧")
                 if (!first) {
                     first = true
@@ -237,6 +244,11 @@ object Video {
 
     /** 一帧（起始码格式），从 buf 的当前位置到末尾。在画面流的线程上调；buf 用完就可以复用。 */
     fun frame(buf: ByteBuffer, key: Boolean) {
+        val cur = Thread.currentThread()
+        if (rxPrioThread !== cur) {
+            rxPrioThread = cur
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+        }
         val c = codec
         if (c == null) {
             if (!first) {

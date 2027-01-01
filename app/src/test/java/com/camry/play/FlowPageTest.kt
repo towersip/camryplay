@@ -14,6 +14,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 投屏时把原厂页面表里的「爱趣听」指到我们。 */
 @RunWith(RobolectricTestRunner::class)
@@ -26,6 +29,8 @@ class FlowPageTest {
         var tail = 0
         val writes = ArrayList<String?>()
         val homes = HashMap<String, String?>()
+        var beforeRead: (() -> Unit)? = null
+        val restored = CountDownLatch(2)
         var went: String? = null
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -44,6 +49,7 @@ class FlowPageTest {
             val id = data.readString()
             reply!!.writeNoException()
             if (code == 6) {
+                beforeRead?.invoke()
                 assertEquals(FlowPage.OURS, id)
                 reply.writeInt(if (known) 1 else 0)
                 if (known) for (s in listOf(FlowPage.OURS, "", "com.gtmc.app.fengyunyx.b819")) reply.writeString(s)
@@ -53,6 +59,7 @@ class FlowPageTest {
             assertEquals(8, code)
             if (id in FlowPage.HOMES) {
                 homes[id!!] = if (data.readInt() == 0) null else { data.readString(); data.readString(); data.readString() }
+                if (homes[id] == null) restored.countDown()
                 return true
             }
             assertEquals(FlowPage.FLOW, id)
@@ -151,6 +158,29 @@ class FlowPageTest {
         set("held", { told++ })
         homes()
         assertEquals("没写成不能说挡好了", 1, told)
+    }
+
+    @Test
+    fun releaseDoesNotWaitForBinderOrRunCancelledCallback() {
+        val reading = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val timedOut = AtomicBoolean()
+        val called = AtomicBoolean()
+        manager.beforeRead = {
+            reading.countDown()
+            if (!resume.await(3, TimeUnit.SECONDS)) timedOut.set(true)
+        }
+        FlowPage.hold { called.set(true) }
+        try {
+            assertTrue(reading.await(3, TimeUnit.SECONDS))
+            FlowPage.release()
+        } finally {
+            resume.countDown()
+        }
+        assertTrue("写入结束后应还原两条桌面记录", manager.restored.await(3, TimeUnit.SECONDS))
+        assertFalse("主线程不应等 Binder 返回", timedOut.get())
+        assertFalse("已取消的拦截不能再通知启动", called.get())
+        assertTrue(manager.homes.values.all { it == null })
     }
 
     @Test

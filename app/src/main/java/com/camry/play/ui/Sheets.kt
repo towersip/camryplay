@@ -11,6 +11,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import com.camry.play.Cast
 import com.camry.play.FlowPage
 import com.camry.play.Hotspot
@@ -35,13 +36,16 @@ fun phonesSheet(a: MainActivity): View {
     val c = Theme.c
     val body = a.col()
     body.add(a.label("切换手机", 34, weight = 500), mb = 14)
+    val rows = a.col()
     if (Link.phones.isEmpty()) {
-        body.add(a.label("还没有配对过的手机", 22, c.mu).apply { gravity = Gravity.CENTER_VERTICAL }, MATCH, 88)
+        rows.add(a.label("还没有配对过的手机", 22, c.mu).apply { gravity = Gravity.CENTER_VERTICAL }, MATCH, 88)
     }
+    val lastAddr = Prefs.lastPhone
+    val byAddr = !Session.wired && lastAddr.isNotEmpty() && Link.phones.any { it.address == lastAddr }
     for (i in Link.phones.indices) {
         val p = Link.phones[i]
-        val current = Session.state == Session.CONNECTED && p.name == Session.phone
-        if (i > 0) body.line()
+        val current = Session.state == Session.CONNECTED && (if (byAddr) p.address == lastAddr else p.name == Session.phone)
+        if (i > 0) rows.line()
         val r = a.row(16)
         r.add(a.icon(R.drawable.ic_phone), 30, 30)
         val t = a.col()
@@ -51,31 +55,33 @@ fun phonesSheet(a: MainActivity): View {
         if (current) {
             r.add(a.label("当前", 20, c.selTx, 600), mr = 16)
         } else {
-            r.add(a.btn("连接", 0, Btn.CTL2) {
+            r.addZ(a.btn("连接", 0, Btn.CTL2) {
                 Link.connect(a, p)
                 a.closeOverlay()
             }, WRAP, 56)
         }
         val del = FrameLayout(a)
         del.background = a.pressable(c.ctl2)
-        del.put(a.icon(R.drawable.ic_trash), 24, 24, Gravity.CENTER)
+        del.putZ(a.icon(R.drawable.ic_trash), 24, 24, Gravity.CENTER)
         del.setOnClickListener {
             Link.forget(p)
             a.openOverlay(::phonesSheet)
         }
-        r.add(del, 64, 56)
-        body.add(r, MATCH, 88)
+        r.addZ(del, 64, 56)
+        rows.addZ(r, MATCH, 86)
     }
+    // 短列表按内容撑开，空间不足时只压缩列表，保留完整的标题与操作区。
+    body.add(ScrollView(a).apply { addView(rows, MATCH, WRAP) }, MATCH, WRAP, 1f)
     body.line()
     val foot = a.row()
-    foot.add(a.btn("配对新手机", R.drawable.ic_plus, Btn.CTL2) {
+    foot.addZ(a.btn("配对新手机", R.drawable.ic_plus, Btn.CTL2) {
         a.closeOverlay()
         FlowPage.bluetooth()
     }, WRAP, 64)
     foot.space()
-    foot.add(a.btn("完成", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 64).setPadding(a.dp(48), 0, a.dp(48), 0)
+    foot.addZ(a.btn("完成", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 64).setPadding(a.dp(48), 0, a.dp(48), 0)
     body.add(foot, MATCH, WRAP, mt = 24)
-    return a.modal(720, body)
+    return a.modal(760, body)
 }
 
 private fun used(p: Phone): String {
@@ -162,7 +168,7 @@ fun exportSheet(a: MainActivity): View {
     val foot = a.row(16)
     val note = a.label("", 20, c.mu)
     val saving = AtomicBoolean(false)
-    foot.add(a.btn("保存日志", R.drawable.ic_export, Btn.CTL2) {
+    foot.addZ(a.btn("保存日志", R.drawable.ic_export, Btn.CTL2) {
         if (!saving.compareAndSet(false, true)) return@btn
         note.text = "正在保存"
         Thread({
@@ -175,15 +181,15 @@ fun exportSheet(a: MainActivity): View {
         }, "export").apply { isDaemon = true }.start()
     }, WRAP, 64)
     foot.add(note, 0, WRAP, 1f)
-    foot.add(a.btn("完成", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 64).setPadding(a.dp(48), 0, a.dp(48), 0)
+    foot.addZ(a.btn("完成", 0, Btn.PRI) { a.closeOverlay() }, WRAP, 64).setPadding(a.dp(48), 0, a.dp(48), 0)
     body.add(foot, MATCH, WRAP, mt = 28)
     // 无线投着屏的手机一定在热点上，不用等查完再换
     show(Session.state == Session.CONNECTED && !Session.wired)
     body.whileAttached({
         Hotspot.onChange = look
         look.run()
-    }, { Hotspot.onChange = null })
-    return a.modal(800, body)
+    }, { if (Hotspot.onChange === look) Hotspot.onChange = null })
+    return a.modal(840, body)
 }
 
 /**
@@ -336,7 +342,7 @@ fun quickSheet(a: MainActivity): View {
     sheet.background = box(c.pop, a.dp(24).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
     sheet.setPadding(a.dp(40), a.dp(20), a.dp(40), a.dp(24))
     sheet.isClickable = true
-    val cols = a.row(72, Gravity.TOP)
+    val cols = a.row(56, Gravity.TOP)
     val l = a.col()
     val r = a.col()
     fun item(col: android.widget.LinearLayout, name: String, control: View, first: Boolean) {
@@ -345,7 +351,7 @@ fun quickSheet(a: MainActivity): View {
         row.add(a.label(name, 24), 0, WRAP, 1f)
         row.add(control)
         if (control is Toggle) row.setOnClickListener { control.performClick() }
-        col.add(row, MATCH, 80)
+        col.addZ(row, MATCH, 78)
     }
     item(l, "投屏外观", a.choice(Prefs.CAR_LOOK, arrayOf("自动", "白天", "黑夜"), 92), true)
     item(l, "转向提示", a.toggle(Prefs.HUD), false)
@@ -360,10 +366,10 @@ fun quickSheet(a: MainActivity): View {
     sheet.line()
 
     val foot = a.row(16)
-    foot.add(a.btn("全部设置", R.drawable.ic_sliders) {
+    foot.addZ(a.btn("全部设置", R.drawable.ic_sliders) {
         a.hideProjection()
         a.show(1)
-    }, WRAP, 64)
+    }, WRAP, 62)
     foot.space()
     var armed = false
     val hint = foot.add(a.label("3 秒后自动取消", 20, c.mu))
@@ -385,7 +391,7 @@ fun quickSheet(a: MainActivity): View {
             off.postDelayed(disarm, 3000)
         }
     }
-    foot.add(off, WRAP, 64)
+    foot.addZ(off, WRAP, 62)
     sheet.add(foot, MATCH, WRAP, mt = 18)
     f.put(sheet, MATCH, WRAP, Gravity.TOP, ml = 28, mt = 14, mr = 28)
     f.whileAttached({}, { off.removeCallbacks(disarm) })

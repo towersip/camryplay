@@ -13,27 +13,56 @@ class Mfi(private val bus: Bus, private val sleep: (Long) -> Unit = { Thread.sle
     }
 
     /** 芯片的总线地址，0 是还没找到。 */
+    @Volatile
     var address = 0
         private set
 
     /** 鉴权协议的大版本（2 或 3），0 是还没读。 */
+    @Volatile
     override var protocol = 0
         private set
 
     private val tmp = ByteArray(132)
     private val select = ByteArray(1)
+    @Volatile
     private var cert: ByteArray? = null
+    @Volatile
+    private var preferredAddress = 0
 
-    /** 找芯片：两个可能的地址轮着试，最多 2 秒。 */
+    /**
+     * 预填入上次持久化的只读芯片信息：冷启动 iAP2 问证书（0xAA00）时 0 毫秒直接答复，
+     * 不必等慢速 I2C 读完 8 页证书；签名（0xAA02）仍照常探测并走真实硬件芯片。
+     */
+    fun seed(cachedAddress: Int, cachedProtocol: Int, cachedCert: ByteArray) {
+        if (cachedAddress !in 0x10..0x11 || cachedProtocol !in 2..3 || cachedCert.isEmpty()) return
+        synchronized(this) {
+            if (preferredAddress == 0) preferredAddress = cachedAddress
+            if (protocol == 0) protocol = cachedProtocol
+            if (cert == null) cert = cachedCert.copyOf()
+        }
+    }
+
+    /** 清除内存证书缓存（调试页硬件自检时强制从芯片重新读取）。 */
+    @Synchronized
+    fun clearCache() {
+        cert = null
+    }
+
+    /** 找芯片：优先试上次找到的地址，两个可能的地址轮着试，最多 2 秒。 */
     @Synchronized
     fun probe(): Boolean {
         if (address != 0) return true
+        val order = if (preferredAddress == 0x11) intArrayOf(0x11, 0x10) else intArrayOf(0x10, 0x11)
         for (i in 0 until 100) {
-            for (a in 0x10..0x11) {
+            for (a in order) {
                 // 设备版本：读出 0 或 0xFF 说明这个地址上没有芯片
                 if (readOnce(a, 0x00, tmp, 1) && tmp[0].toInt() != 0 && tmp[0].toInt() != -1) {
                     address = a
-                    if (read(0x02, tmp, 1)) protocol = tmp[0].toInt() and 0xff
+                    if (read(0x02, tmp, 1)) {
+                        val p = tmp[0].toInt() and 0xff
+                        if (protocol != 0 && protocol != p) cert = null
+                        protocol = p
+                    }
                     return true
                 }
             }
@@ -71,25 +100,27 @@ class Mfi(private val bus: Bus, private val sleep: (Long) -> Unit = { Thread.sle
         return false
     }
 
-    /** 证书。读一次要一百多毫秒，读到以后留着，所以可以在连接之前先读好。 */
-    @Synchronized
+    /** 证书。读一次要一百多毫秒，读到以后留着；命中缓存时无需等待 probe 锁，0 毫秒直接返回。 */
     override fun certificate(): ByteArray? {
         cert?.let { return it }
-        if (!probe() || !read(0x30, tmp, 2)) return null
-        val len = (tmp[0].toInt() and 0xff shl 8) or (tmp[1].toInt() and 0xff)
-        if (len !in 1..4096) return null
-        val out = ByteArray(len)
-        val page = ByteArray(128)
-        var done = 0
-        var reg = 0x31
-        while (done < len) {
-            val n = minOf(128, len - done)
-            if (!read(reg++, page, n)) return null
-            System.arraycopy(page, 0, out, done, n)
-            done += n
+        synchronized(this) {
+            cert?.let { return it }
+            if (!probe() || !read(0x30, tmp, 2)) return null
+            val len = (tmp[0].toInt() and 0xff shl 8) or (tmp[1].toInt() and 0xff)
+            if (len !in 1..4096) return null
+            val out = ByteArray(len)
+            val page = ByteArray(128)
+            var done = 0
+            var reg = 0x31
+            while (done < len) {
+                val n = minOf(128, len - done)
+                if (!read(reg++, page, n)) return null
+                System.arraycopy(page, 0, out, done, n)
+                done += n
+            }
+            cert = out
+            return out
         }
-        cert = out
-        return out
     }
 
     /** 让芯片对质询签名。芯片算的时候不应答，隔 10 毫秒问一次，最多等 3 秒。 */

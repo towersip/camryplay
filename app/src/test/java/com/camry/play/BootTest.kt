@@ -34,6 +34,7 @@ class BootTest {
         Prefs.init(app)
         Prefs[Prefs.BOOT_ADB] = 0        // 默认不真去调 root，单个测试自己开
         set("openedAt", 0L)
+        set("openedAction", "")
         set("home", false)
         Video.front = false
     }
@@ -68,6 +69,25 @@ class BootTest {
         app.packageManager.queryBroadcastReceivers(Intent(action).setPackage(app.packageName), 0).map { it.activityInfo.name }
 
     @Test
+    fun startupTimingStopsAtFirstDisplayedFrame() {
+        Logs.clear()
+        Startup.begin()
+        ShadowLooper.idleMainLooper(250, TimeUnit.MILLISECONDS)
+        Startup.mark("蓝牙服务就绪")
+        ShadowLooper.idleMainLooper(750, TimeUnit.MILLISECONDS)
+        Startup.firstFrame()
+        Startup.firstFrame()
+        Startup.mark("后台重连")
+        val out = java.io.ByteArrayOutputStream()
+        Logs.dump(out, true)
+        val text = out.toString("UTF-8")
+        assertTrue(text, text.contains("应用启动后 250 毫秒，蓝牙服务就绪"))
+        assertTrue(text, text.contains("应用启动后 1000 毫秒，首帧已送显示"))
+        assertEquals(1, Regex("首帧已送显示").findAll(text).count())
+        assertFalse(text.contains("后台重连"))
+    }
+
+    @Test
     fun opensOncePerPowerOn() {
         val main = MainActivity::class.java.name
         for ((first, second) in listOf(Intent.ACTION_BOOT_COMPLETED to Boot.RESUME, Boot.RESUME to Intent.ACTION_BOOT_COMPLETED)) {
@@ -78,6 +98,13 @@ class BootTest {
             after(70_000)
             assertEquals("又上电一次", main, opened(second))
         }
+        // 短时熄火再上电（20 秒内再次收到 RESUME）：同一种广播超过 5 秒防抖应重新打开；5 秒内防抖不重复开
+        set("openedAt", 0L)
+        assertEquals(main, opened(Boot.RESUME))
+        after(2_000)
+        assertNull("5 秒内防抖", opened(Boot.RESUME))
+        after(20_000)
+        assertEquals("短时熄火再上电，应重新自启", main, opened(Boot.RESUME))
         // 开机计时回到了过去，不能当成刚打开过
         after(-5_000)
         assertEquals(main, opened(Boot.RESUME))
@@ -112,6 +139,21 @@ class BootTest {
         ShadowLooper.idleMainLooper(Boot.HOLD_MS, TimeUnit.MILLISECONDS)
         assertNull("只打开一次", shadowOf(app).nextStartedActivity)
         assertFalse("还原了", f("holding").getBoolean(FlowPage))
+    }
+
+    @Test
+    fun secondResumeGetsItsOwnFullHoldWindow() {
+        val holding = FlowPage::class.java.getDeclaredField("holding").apply { isAccessible = true }
+        fun pass(ms: Long) = ShadowLooper.idleMainLooper(ms, TimeUnit.MILLISECONDS)
+        Boot().onReceive(app, Intent(Boot.RESUME))
+        pass(5_500)
+        Boot().onReceive(app, Intent(Boot.RESUME))
+        pass(Boot.HOLD_MS - 5_500)
+        assertTrue("上一轮的还原任务不能解除本轮拦截", holding.getBoolean(null))
+        pass(5_499)
+        assertTrue(holding.getBoolean(null))
+        pass(1)
+        assertFalse("本轮到期仍须还原", holding.getBoolean(null))
     }
 
     private fun running(on: Boolean) = Wired::class.java.getDeclaredField("running").apply { isAccessible = true }.setBoolean(null, on)
@@ -179,7 +221,7 @@ class BootTest {
         Boot.left(app)
         assertTrue(looked.tryAcquire(5, TimeUnit.SECONDS))
         assertTrue("一共看三次", looked.tryAcquire(2, 5, TimeUnit.SECONDS))
-        after(11_000)
+        after(Boot.HOME_MS + 1_000)
         Boot.left(app)
         assertFalse(looked.tryAcquire(900, TimeUnit.MILLISECONDS))
     }

@@ -194,9 +194,11 @@ __attribute__((noinline)) static int aac_decode(decoder *d, uint32_t len) {
     pthread_mutex_lock(&lock);
     cur = d;
     int r = f_decode(d->h, d->in, len, &used, &pcm, &size);
+    if (r == FORMAT_CHANGED) d->checked = 0;
     if (r != 0 && r != FORMAT_CHANGED) n = -1;
     else if (!pcm || size == 0) n = 0;
     else if (size > OUT_MAX) n = -1;
+    else if (size % (2 * d->channels) != 0) n = -2;
     else n = (int)size;
     if (n > 0 && !d->checked) {
         param p;

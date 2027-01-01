@@ -30,6 +30,8 @@ class BluetoothTest {
 
     /** 假的蓝牙服务进程。重启就是换一个新的。手机的设定存在车机的数据库里，重启也还在，所以不放在这里面。 */
     private inner class Daemon(val library: Boolean = true) : Binder() {
+        var addressReads = 0
+        var readsBeforeConnect = -1
         var client: IBinder? = null
         var phone = 0                       // 电话那一路连着的手机
         var loaded = library                // 配对表读出来了没有
@@ -58,10 +60,13 @@ class BluetoothTest {
                 16 -> if (library) { r.writeInt(0); string(r, "02:00:00:00:00:01") } else r.writeInt(-115)
                 27 -> if (phone > 0) { r.writeInt(0); r.writeInt(line(phone)) } else r.writeInt(-108)
                 43 -> { resumed++; r.writeInt(0) }
-                63 -> { calls.add(data.readInt()); r.writeInt(refuses) }
+                63 -> { readsBeforeConnect = addressReads; calls.add(data.readInt()); r.writeInt(refuses) }
                 64 -> { cuts.add(data.readInt()); r.writeInt(0) }
                 65 -> { r.writeInt(0); r.writeInt(if (data.readInt() == phone) 1 else 0) }
-                74, 75 -> data.readInt().let { if (known(it)) { r.writeInt(0); string(r, "02:00:00:00:00:0${it % 10}") } else r.writeInt(-109) }
+                74, 75 -> data.readInt().let {
+                    if (code == 74) addressReads++
+                    if (known(it)) { r.writeInt(0); string(r, "02:00:00:00:00:0${it % 10}") } else r.writeInt(-109)
+                }
                 76 -> data.readInt().let { if (known(it)) { r.writeInt(0); r.writeInt(line(it)) } else r.writeInt(-109) }
                 81 -> data.readInt().let { if (known(it)) { r.writeInt(0); r.writeInt(settings[it]!!) } else r.writeInt(-109) }
                 133 -> {
@@ -219,6 +224,36 @@ class BluetoothTest {
     }
 
     @Test
+    fun aServiceThatAppearsDuringBootIsFoundInTheFirstSecond() {
+        daemon = null
+        Bluetooth.binderDied()
+        settle(1000) // 蓝牙进程重启后的首次查询，服务尚未出现
+        val replacement = Daemon()
+        daemon = replacement
+        settle(249)
+        assertEquals(null, replacement.client)
+        settle(1)
+        assertTrue(replacement.client != null)
+        assertEquals(0, field("retries").getInt(null))
+    }
+
+    @Test
+    fun missingServiceBacksOffAndEventuallyStops() {
+        daemon = null
+        Bluetooth.binderDied()
+        settle(1000)
+        assertEquals(1, field("retries").getInt(null))
+        settle(250)
+        assertEquals(2, field("retries").getInt(null))
+        settle(70_000)
+        assertEquals(8, field("retries").getInt(null))
+        val late = Daemon()
+        daemon = late
+        settle(70_000)
+        assertEquals(null, late.client)
+    }
+
+    @Test
     fun recoversAfterTheServiceDiesWhileDialing() {
         daemon!!.phoneUp(4)
         assertEquals(1, dials)
@@ -323,6 +358,17 @@ class BluetoothTest {
     }
 
     /** 上电时不等车机自己那 10 秒一次的重连，马上叫它去连上次那台；连上了接着连串口。 */
+    @Test
+    fun callsRememberedPhoneBeforeReadingTheWholeList() {
+        stop()
+        daemon = Daemon()
+        powerOn()
+        assertEquals(listOf(5), calls)
+        assertEquals(5, daemon!!.readsBeforeConnect)
+        assertTrue(daemon!!.addressReads <= 5 + 1 + 35)
+        assertEquals(2, Link.phones.size)
+    }
+
     @Test
     fun callsTheLastPhoneRightAfterPowerOn() {
         stop()

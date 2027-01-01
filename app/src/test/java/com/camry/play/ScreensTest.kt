@@ -16,6 +16,8 @@ import com.camry.play.carplay.Info
 import com.camry.play.ui.Theme
 import com.camry.play.ui.Timeline
 import com.camry.play.ui.exportSheet
+import com.camry.play.ui.phonesSheet
+import com.camry.play.ui.zdp
 import com.camry.play.ui.sizeChoice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -326,6 +328,45 @@ class ScreensTest {
 
     /** 界面在前面时连上了就进投屏，不靠第一帧来叫；界面起来以前就连上的，一起来也进投屏；断开了回到应用。 */
     @Test
+    fun connectingKeepsTheSameStageAndShortcutViews() {
+        Session.end()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+        fun label(text: String): View {
+            val hits = ArrayList<View>()
+            a.window.decorView.findViewsWithText(hits, text, View.FIND_VIEWS_WITH_TEXT)
+            return hits.first { it is TextView && it.text.toString() == text }
+        }
+        val updates = ArrayList<Int>()
+        val listener = Runnable { updates.add(Session.stage) }
+        try {
+            val shortcut = label("导航 HUD")
+            Session.begin("test", 100)
+            val button = label("取消连接")
+            val stage = label("蓝牙")
+            Session.listen(listener)
+            Session.found("test", 110)
+            Session.reach(2, 300)
+            assertEquals(listOf(3), updates)
+            assertEquals(listOf(200, 0, 0, 0), Session.ms.toList())
+            assertTrue(shortcut === label("导航 HUD"))
+            assertTrue(stage === label("蓝牙"))
+            assertTrue(button === label("取消连接"))
+            Session.reach(3, 400)
+            main.idle()
+            a.hideProjection()
+            main.idle()
+            assertTrue(label("进入投屏").isShown)
+        } finally {
+            Session.unlisten(listener)
+            Session.end()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun aConnectedSessionShowsTheProjection() {
         fun active(a: MainActivity) = MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }.get(a)
             .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
@@ -338,9 +379,12 @@ class ScreensTest {
         assertTrue("连上了", active(a))
         val b = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         assertTrue("起来以前就连上了", active(b))
+        val shell = MainActivity::class.java.getDeclaredField("shell").apply { isAccessible = true }
+        assertTrue("已连接时不应先创建隐藏的首页", shell.get(b) == null)
         Session.end()
         assertFalse(active(a))
         assertFalse(active(b))
+        assertTrue("断开后必须补建首页", (shell.get(b) as View).visibility == View.VISIBLE)
     }
 
     /** 显示着顶栏（车机上 71 像素）时，常用设置页最后一行仍整行看得见。 */
@@ -357,9 +401,101 @@ class ScreensTest {
         val rows = padWrap.getChildAt(0) as ViewGroup
         val last = rows.getChildAt(rows.childCount - 1)
         assertEquals(720 - 71 - MainActivity.HEAD_H - 1, page.height)
-        assertEquals("常用页最后一行没被压扁", 72, last.height)
+        assertEquals("常用页最后一行没被压扁", 84, last.height)
         assertTrue("常用页最后一行到 ${padWrap.paddingTop + last.bottom}，只有 ${page.height}", padWrap.paddingTop + last.bottom <= page.height)
         Prefs[Prefs.TOP_BAR] = 0
+    }
+
+    /** 切换「界面大小」（小 / 中 / 大）即时缩放本应用界面，且三档下首页/常用/调试页与顶栏均无溢出裁切。 */
+    @Test
+    fun uiSizeScalesAppUiImmediatelyAndFitsAllModes() {
+        val main = shadowOf(Looper.getMainLooper())
+        val controller = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(Intent.ACTION_MAIN).putExtra("demo", "ok").putExtra("page", 3).putExtra("key", 1),
+        ).setup()
+        val a = controller.get()
+        main.idle()
+        val titleField = MainActivity::class.java.getDeclaredField("title").apply { isAccessible = true }
+        val subField = MainActivity::class.java.getDeclaredField("subtitle").apply { isAccessible = true }
+        val sizes = FloatArray(3)
+        try {
+            for (sz in 1..3) {
+                Prefs[Prefs.UI_SIZE] = sz
+                main.idle()
+                a.show(3)
+                main.idle()
+                val tv = titleField.get(a) as TextView
+                val sv = subField.get(a) as TextView
+                sizes[sz - 1] = tv.textSize
+                val titleCol = tv.parent as View
+                val head = titleCol.parent as View
+                assertTrue(
+                    "界面大小 $sz 顶栏文字高度 ${titleCol.height} 超过可用高度 ${head.height - head.paddingTop - head.paddingBottom}",
+                    titleCol.height <= head.height - head.paddingTop - head.paddingBottom,
+                )
+                assertTrue("副标题字号应同步缩放", sv.textSize > 0f)
+                for (p in intArrayOf(0, 1, 6)) {
+                    a.show(p)
+                    main.idle()
+                    fun findScroll(v: View): ScrollView? {
+                        if (v is ScrollView) return v
+                        if (v is ViewGroup) for (i in 0 until v.childCount) findScroll(v.getChildAt(i))?.let { return it }
+                        return null
+                    }
+                    val s = findScroll(a.window.decorView)!!
+                    assertFalse("界面大小 $sz 第 $p 页不应溢出滚动", s.canScrollVertically(1))
+                }
+            }
+            assertTrue("中号字号应大于小号: ${sizes.joinToString()}", sizes[1] > sizes[0])
+            assertTrue("大号字号应大于中号: ${sizes.joinToString()}", sizes[2] > sizes[1])
+        } finally {
+            Prefs[Prefs.UI_SIZE] = 2
+            controller.pause().stop().destroy()
+            Session.end()
+        }
+    }
+
+    @Test
+    fun largePhoneListScrollsWithoutClippingActionsUnderTopBar() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        val phones = Link.phones.toList()
+        val size = Prefs[Prefs.UI_SIZE]
+        val bar = Prefs[Prefs.TOP_BAR]
+        try {
+            MainActivity::class.java.getDeclaredField("topBar").apply { isAccessible = true }.setInt(a, 71)
+            Prefs[Prefs.TOP_BAR] = 1
+            Prefs[Prefs.UI_SIZE] = 3
+            Link.phones.clear()
+            for (i in 1..5) Link.phones.add(Phone("手机 $i", "addr$i", 0))
+            a.openOverlay(::phonesSheet)
+            main.idle()
+            val overlay = MainActivity::class.java.getDeclaredField("overlay").apply { isAccessible = true }.get(a) as ViewGroup
+            val body = overlay.getChildAt(0) as ViewGroup
+            val foot = body.getChildAt(body.childCount - 1) as ViewGroup
+            val list = body.getChildAt(1) as ScrollView
+            assertTrue(list.canScrollVertically(1))
+            val y = foot.top
+            list.scrollTo(0, list.getChildAt(0).height)
+            main.idle()
+            assertTrue(list.scrollY > 0)
+            assertFalse(list.canScrollVertically(1))
+            assertEquals(y, foot.top)
+            for (button in listOf(foot.getChildAt(0), foot.getChildAt(foot.childCount - 1))) {
+                val visible = android.graphics.Rect()
+                assertTrue(button.getGlobalVisibleRect(visible))
+                assertEquals(a.zdp(64), visible.height())
+            }
+        } finally {
+            a.closeOverlay()
+            Link.phones.clear()
+            Link.phones.addAll(phones)
+            Prefs[Prefs.TOP_BAR] = bar
+            Prefs[Prefs.UI_SIZE] = size
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test

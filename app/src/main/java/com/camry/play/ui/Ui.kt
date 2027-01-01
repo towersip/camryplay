@@ -44,6 +44,19 @@ fun Context.uiScale(): Float {
 /** dp 转像素（按 1280 设计基准缩放）。0、WRAP、MATCH 原样返回。 */
 fun Context.dp(v: Int): Int = if (v <= 0) v else (v * uiScale() + 0.5f).toInt()
 
+/** 跟随「界面大小」（小 / 中 / 大）的应用自身缩放系数。 */
+fun uiZoom(): Float = when ((Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)) {
+    0 -> 0.90f
+    2 -> 1.12f
+    else -> 1.00f
+}
+
+/** 跟随「界面大小」缩放的 dp 转像素（用于文字、图标、控件与可滚动行高）。0、WRAP、MATCH 原样返回。 */
+fun Context.zdp(v: Int): Int = if (v <= 0) v else (v * uiScale() * uiZoom() + 0.5f).toInt()
+
+/** 跟随「界面大小」缩放的 dp 转像素（支持小数，用于字号与精细描边）。 */
+fun Context.zdpf(v: Float): Float = v * uiScale() * uiZoom()
+
 fun box(color: Int, radius: Float = 0f, strokeW: Int = 0, stroke: Int = 0): GradientDrawable =
     GradientDrawable().apply {
         setColor(color)
@@ -75,7 +88,7 @@ fun weight(w: Int): Typeface = if (w >= 600) Typeface.DEFAULT_BOLD else if (w >=
 fun Context.label(text: CharSequence?, size: Int, color: Int = Theme.c.tx, weight: Int = 400): TextView =
     TextView(this).apply {
         this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, dpf(size.toFloat()))
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, zdpf(size.toFloat()))
         setTextColor(color)
         typeface = weight(weight)
         includeFontPadding = true
@@ -133,8 +146,8 @@ fun Context.sectionCard(
             setColor(c.cardSub)
             cornerRadii = floatArrayOf(ri, ri, ri, ri, 0f, 0f, 0f, 0f)
         }
-        hdr.setPadding(dp(24), dp(11), dp(24), dp(11))
-        hdr.add(label(title, 15, c.mu, 600), 0, WRAP, 1f)
+        hdr.setPadding(dp(24), dp(12), dp(24), dp(12))
+        hdr.add(label(title, 18, c.mu, 600), 0, WRAP, 1f)
         if (badge != null) hdr.add(badge)
         outer.addView(
             hdr,
@@ -160,6 +173,18 @@ fun <T : View> LinearLayout.add(
     return v
 }
 
+/** 添加子 View：宽高跟随「界面大小」缩放，外边距仍按屏幕基准 dp。 */
+fun <T : View> LinearLayout.addZ(
+    v: T, w: Int = WRAP, h: Int = WRAP, weight: Float = 0f, ml: Int = 0, mt: Int = 0, mr: Int = 0, mb: Int = 0, gravity: Int = -1,
+): T {
+    val c = context
+    val lp = LinearLayout.LayoutParams(c.zdp(w), c.zdp(h), weight)
+    lp.setMargins(c.dp(ml), c.dp(mt), c.dp(mr), c.dp(mb))
+    lp.gravity = gravity
+    addView(v, lp)
+    return v
+}
+
 /** 占掉剩下的空间。 */
 fun LinearLayout.space() {
     addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
@@ -170,6 +195,17 @@ fun <T : View> FrameLayout.put(
 ): T {
     val c = context
     val lp = FrameLayout.LayoutParams(c.dp(w), c.dp(h), gravity)
+    lp.setMargins(c.dp(ml), c.dp(mt), c.dp(mr), c.dp(mb))
+    addView(v, lp)
+    return v
+}
+
+/** 放入 FrameLayout：宽高跟随「界面大小」缩放，外边距仍按屏幕基准 dp。 */
+fun <T : View> FrameLayout.putZ(
+    v: T, w: Int = MATCH, h: Int = MATCH, gravity: Int = Gravity.NO_GRAVITY, ml: Int = 0, mt: Int = 0, mr: Int = 0, mb: Int = 0,
+): T {
+    val c = context
+    val lp = FrameLayout.LayoutParams(c.zdp(w), c.zdp(h), gravity)
     lp.setMargins(c.dp(ml), c.dp(mt), c.dp(mr), c.dp(mb))
     addView(v, lp)
     return v
@@ -187,7 +223,7 @@ class Btn(ctx: Context) : LinearLayout(ctx) {
 
     init {
         gravity = Gravity.CENTER
-        addView(icon, LayoutParams(ctx.dp(22), ctx.dp(22)).apply { rightMargin = ctx.dp(10) })
+        addView(icon, LayoutParams(ctx.zdp(22), ctx.zdp(22)).apply { rightMargin = ctx.dp(10) })
         addView(text)
     }
 
@@ -208,11 +244,11 @@ class Btn(ctx: Context) : LinearLayout(ctx) {
             OFF -> box(c.ctl, context.dp(16).toFloat())
             else -> context.pressable(c.card, 16, 1, c.cardBd)
         }
-        val pad = context.dp(if (kind == PRI) 28 else 22)
+        val pad = context.dp(if (kind == PRI) 26 else 20)
         setPadding(pad, 0, pad, 0)
         text.text = label
         text.setTextColor(fg)
-        text.setTextSize(TypedValue.COMPLEX_UNIT_PX, context.dpf(if (kind == PRI || kind == OFF) 22f else 20f))
+        text.setTextSize(TypedValue.COMPLEX_UNIT_PX, context.zdpf(if (kind == PRI || kind == OFF) 22f else 20f))
         text.typeface = weight(if (kind == CTL || kind == CTL2) 500 else 600)
         icon.visibility = if (iconRes == 0) GONE else VISIBLE
         if (iconRes != 0) {
@@ -247,7 +283,7 @@ class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit)
             invalidate()
         }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val d = ctx.uiScale()
+    private val d = ctx.uiScale() * uiZoom()
 
     init {
         setOnClickListener {
@@ -256,15 +292,15 @@ class Toggle(ctx: Context, on: Boolean, private val onChange: (Boolean) -> Unit)
         }
     }
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((70 * d).toInt(), (38 * d).toInt())
+    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((80 * d).toInt(), (44 * d).toInt())
 
     override fun onDraw(c: Canvas) {
         val h = height.toFloat()
         paint.color = if (on) Theme.c.ok else Theme.c.off
         c.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2, h / 2, paint)
         paint.color = Color.WHITE
-        val r = 15f * d
-        c.drawCircle(if (on) width - 4f * d - r else 4f * d + r, h / 2, r, paint)
+        val r = 17.5f * d
+        c.drawCircle(if (on) width - 4.5f * d - r else 4.5f * d + r, h / 2, r, paint)
     }
 }
 
@@ -283,10 +319,10 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
         dividerDrawable = GradientDrawable().apply { setSize(ctx.dp(4), 0) }
         showDividers = SHOW_DIVIDER_MIDDLE
         for (i in labels.indices) {
-            val t = ctx.label(labels[i], 18)
+            val t = ctx.label(labels[i], 20)
             t.gravity = Gravity.CENTER
             if (itemW == 0) {
-                t.minWidth = ctx.dp(76)
+                t.minWidth = ctx.zdp(86)
                 t.setPadding(ctx.dp(16), 0, ctx.dp(16), 0)
             }
             t.setOnClickListener {
@@ -296,7 +332,7 @@ class Segmented(ctx: Context, labels: Array<String>, sel: Int, itemW: Int = 0, p
                     onSel(i)
                 }
             }
-            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.dp(itemW), ctx.dp(40)))
+            addView(t, LayoutParams(if (itemW == 0) WRAP else ctx.zdp(itemW), ctx.zdp(48)))
         }
         paint()
     }
@@ -329,16 +365,16 @@ class Stepper(
 
     init {
         gravity = Gravity.CENTER_VERTICAL
-        addView(key(R.drawable.ic_minus, -step), LayoutParams(ctx.dp(58), ctx.dp(50)))
+        addView(key(R.drawable.ic_minus, -step), LayoutParams(ctx.zdp(56), ctx.zdp(48)))
         text.gravity = Gravity.CENTER
-        addView(text, LayoutParams(ctx.dp(146), WRAP))
-        addView(key(R.drawable.ic_plus, step), LayoutParams(ctx.dp(58), ctx.dp(50)))
+        addView(text, LayoutParams(ctx.zdp(146), WRAP))
+        addView(key(R.drawable.ic_plus, step), LayoutParams(ctx.zdp(56), ctx.zdp(48)))
         show()
     }
 
     private fun key(icon: Int, by: Int): View = FrameLayout(context).apply {
         background = context.pressable(Theme.c.ctl, 13)
-        put(context.icon(icon), 24, 24, Gravity.CENTER)
+        putZ(context.icon(icon), 24, 24, Gravity.CENTER)
         setOnClickListener {
             val v = (value + by).coerceIn(min, max)
             if (v != value) {
@@ -352,16 +388,16 @@ class Stepper(
     private fun show() {
         val n = value.toString()
         val s = SpannableString("$n $unit")
-        s.setSpan(AbsoluteSizeSpan(context.dp(19), false), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        s.setSpan(AbsoluteSizeSpan(context.zdp(20), false), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         s.setSpan(ForegroundColorSpan(Theme.c.mu), n.length, s.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         text.text = s
     }
 }
 
 /** 设置项左边的名字和说明：名字是短名词，说明是下面的灰色小字。 */
-fun Context.caption(title: String, sub: String): LinearLayout = col(1).apply {
-    add(label(title, 21, weight = 500))
-    add(label(sub, 15, Theme.c.mu))
+fun Context.caption(title: String, sub: String): LinearLayout = col(2).apply {
+    add(label(title, 24, weight = 500))
+    add(label(sub, 18, Theme.c.mu))
 }
 
 /** 一行设置：左边名字和说明，右边控件。[first] 为假时上面带分隔线。右边是开关时点整行都能切换。 */
@@ -371,7 +407,7 @@ fun LinearLayout.setting(title: String, sub: String, control: View, first: Boole
     r.add(context.caption(title, sub), 0, WRAP, 1f)
     r.add(control, ml = 16)
     if (control is Toggle) r.setOnClickListener { control.performClick() }
-    add(r, MATCH, h)
+    addZ(r, MATCH, h)
 }
 
 fun Context.toggle(p: Pref): Toggle = Toggle(this, Prefs.on(p)) { Prefs[p] = if (it) 1 else 0 }

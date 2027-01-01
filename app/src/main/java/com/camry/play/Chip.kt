@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import com.camry.play.carplay.I2c
+import com.camry.play.carplay.Identity
 import com.camry.play.carplay.Mfi
 
 /**
@@ -14,11 +15,14 @@ import com.camry.play.carplay.Mfi
  * 打开以后手里的句柄不再看节点的权限，所以放开的时间只有几十毫秒，退出时没有东西要还原。
  * 放开之前先在 [Undo] 里记一笔：这几十毫秒里被杀掉的话，下次启动先改回去。
  *
+ * 芯片焊在主板上，I2C 地址、协议版本与只读证书终身不变：首次读出后缓存到本地，
+ * 下次冷启动可直接秒回证书并优先探测正确地址，省去开机 I2C 8 页读取与重试延迟。
  * 都在后台线程调（要等 root 通道，芯片也慢）。
  */
 internal object Chip {
     val mfi = Mfi(I2c)
     private const val ALLOW = "chmod 666 /dev/i2c-1"
+    private const val CACHE_PREF = "mfi_cache"
     private lateinit var app: Context
 
     /**
@@ -27,27 +31,55 @@ internal object Chip {
      */
     fun start(context: Context) {
         app = context.applicationContext
-        Thread({ warm() }, "chip").start()
+        Thread({ warm() }, "chip").apply { isDaemon = true }.start()
+    }
+
+    private fun loadCache(): Boolean {
+        val sp = app.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE)
+        val addr = sp.getInt("addr", 0)
+        val proto = sp.getInt("proto", 0)
+        val hex = sp.getString("cert", null) ?: return false
+        val bytes = Identity.unhex(hex) ?: return false
+        if (addr !in 0x10..0x11 || proto !in 2..3 || bytes.isEmpty()) return false
+        mfi.seed(addr, proto, bytes)
+        return true
+    }
+
+    private fun saveCache(cert: ByteArray) {
+        val sp = app.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE)
+        val hex = Identity.hex(cert)
+        if (sp.getInt("addr", 0) == mfi.address && sp.getInt("proto", 0) == mfi.protocol && sp.getString("cert", null) == hex) return
+        sp.edit().putInt("addr", mfi.address).putInt("proto", mfi.protocol).putString("cert", hex).apply()
     }
 
     /** 打开节点，把证书先读出来留着，连接的时候就不用等。 */
     private fun warm() {
         try {
             val t = SystemClock.uptimeMillis()
-            val problem = open() ?: if (!mfi.probe()) "芯片没有应答" else if (mfi.certificate() == null) "读不出证书" else null
+            val cached = loadCache()
+            val cert: ByteArray?
+            val problem = open() ?: if (!mfi.probe()) "芯片没有应答" else {
+                cert = mfi.certificate()
+                if (cert == null) "读不出证书" else {
+                    saveCache(cert)
+                    null
+                }
+            }
             if (problem != null) Logs.warn("鉴权芯片用不了：$problem")
             else Logs.core("鉴权芯片就绪：地址 0x${Integer.toHexString(mfi.address)}，协议 ${mfi.protocol}，" +
-                "证书 ${mfi.certificate()?.size} 字节，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
+                "证书 ${mfi.certificate()?.size} 字节${if (cached) "（命中缓存）" else ""}，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
         } catch (e: Throwable) {
             Logs.warn("鉴权芯片初始化异常：${e.message ?: e.javaClass.simpleName}")
         }
     }
 
-    /** 调试页用：从打开节点到签出一个名，整条路走一遍。 */
+    /** 调试页用：从打开节点到签出一个名，整条路走一遍（强制从芯片重读证书并刷新缓存）。 */
     fun check(): String {
         open()?.let { return "-$it" }
+        mfi.clearCache()
         if (!mfi.probe()) return "-芯片没有应答"
-        mfi.certificate() ?: return "-读不出证书"
+        val cert = mfi.certificate() ?: return "-读不出证书"
+        saveCache(cert)
         val t = SystemClock.uptimeMillis()
         val signature = mfi.sign(ByteArray(if (mfi.protocol >= 3) 32 else 20)) ?: return "-签不出名，错误码 ${mfi.error()}"
         Logs.core("鉴权芯片试签：签名 ${signature.size} 字节，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
