@@ -1936,4 +1936,51 @@ class BluetoothTest {
             Bluetooth.outside = prevOutside
         }
     }
+
+    /** 正常无线投屏收到 disableBluetooth 调 release() 时没有未决拨号，不得残留 serialAborted 拦截之后手机主动发起的串口。 */
+    @Test
+    fun disableBluetoothReleaseDoesNotBlockLaterPhoneInitiatedSerial() {
+        daemon!!.phoneUp(4)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        assertEquals(0, field("port").getInt(null))
+
+        // 模拟 Cast.onCommand("disableBluetooth") -> Bluetooth.release()
+        Bluetooth.release()
+        settle()
+        assertEquals(-1, field("port").getInt(null))
+        assertFalse("未在拨号中释放串口不得置位 serialAborted", field("serialAborted").getBoolean(null))
+
+        // 关掉自动连接，模拟投屏结束后手机自己主动发起 PORT_UP：必须正常接纳，不得被残留标志挂断
+        Prefs[Prefs.AUTO_CONNECT] = 0
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals("手机主动发起的串口应正常接通", 0, field("port").getInt(null))
+    }
+
+    /** 切手机放弃旧串口时应顺带清零 offered，且仅在确有未决拨号时拦截迟到的 PORT_UP，随后不影响新连接。 */
+    @Test
+    fun switchingPhoneClearsOfferedAndAbortsOnlyInFlightDial() {
+        daemon!!.phoneUp(4)
+        credentialsSent()
+        phoneAnswers()
+        assertTrue(Bluetooth.offered > 0)
+
+        // 已有活跃 port（非拨号中）时切另一台手机：清零 offered 且不置位 serialAborted
+        press("02:00:00:00:00:05")
+        assertEquals("切手机放弃旧串口后 offered 应清零", 0L, Bluetooth.offered)
+        assertFalse("已连上的串口挂断不应置位 serialAborted", field("serialAborted").getBoolean(null))
+
+        // 5 号连上进入未决拨号，再取消：应置位 serialAborted 拦截迟到的 PORT_UP，并在消费一次后自动复位
+        daemon!!.phoneUp(5)
+        assertTrue(field("dialing").getBoolean(null))
+        Bluetooth.release()
+        settle()
+        assertTrue("未决拨号被撤销应置位 serialAborted", field("serialAborted").getBoolean(null))
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals("迟到的旧 PORT_UP 必须被拒", -1, field("port").getInt(null))
+        assertFalse("消费掉迟到 PORT_UP 后 serialAborted 应复位", field("serialAborted").getBoolean(null))
+        // 之后若手机重新主动发起 PORT_UP，不再被历史标记误杀
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals("复位后新的串口连接应正常接通", 0, field("port").getInt(null))
+    }
 }

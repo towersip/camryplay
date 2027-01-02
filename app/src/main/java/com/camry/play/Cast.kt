@@ -389,6 +389,10 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     @Volatile
     private var modeExpanded = false
 
+    /** 当前是否正在投屏画面上标定程序坞导航位：标定期间按 MODE 键只拦截不发送触控/主屏键，避免打断标定。 */
+    @Volatile
+    internal var modeCalibrating = false
+
     /** 当前投屏会话生效的程序坞位置；未连接时取当前设置。 */
     internal fun modeDockBottom(): Boolean = air?.dockBottom ?: Prefs.on(Prefs.DOCK)
 
@@ -429,6 +433,10 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     fun modeKey(): Boolean {
         val mode = Prefs[Prefs.BLOCK_MODE]
         if (mode == 0 || !Video.front && iap == null) return false
+        if (mode == 2 && modeCalibrating) {
+            Logs.core("方向盘 MODE 键按下，标定中已拦截")
+            return true
+        }
         if (mode == 2 && iap != null && Session.state == Session.CONNECTED) {
             val a = air
             if (a != null) {
@@ -510,8 +518,9 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             main.removeCallbacks(warmCompass)
             Car.warmCompass(false)
             val now = SystemClock.uptimeMillis()
-            // 正常是蓝牙那一头先开始计时；没有的话从这里算起
-            if (Session.state != Session.CONNECTING) Session.begin("iPhone", now, Wired.running)
+            // 正常是蓝牙那一头先开始计时；同通道已连接状态下快速重连保留原手机名，其余从这里算起
+            val reusePhone = if (Session.state == Session.CONNECTED && Session.wired == Wired.running && Session.phone.isNotEmpty()) Session.phone else "iPhone"
+            if (Session.state != Session.CONNECTING) Session.begin(reusePhone, now, Wired.running)
             Session.reach(2, now)
             Logs.core("手机 $phone 连上了投屏")
             sentTitle = ""

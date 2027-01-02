@@ -244,6 +244,11 @@ class MainActivity : Activity() {
     }
 
     private var calibrating = false
+        set(v) {
+            field = v
+            Cast.modeCalibrating = v
+        }
+    private var calibratingReturnToSettings = false
 
     override fun onStop() {
         // 切离前台（例如按 Home、倒车影像、原厂收音机）时立即停掉手机传包端口，防止后台长期监听 8990；同时退出标定覆盖层
@@ -257,6 +262,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        calibrating = false
+        calibratingReturnToSettings = false
         Session.unlisten(onSession)
         Prefs.unlisten(onPref)
         Car.onNight = null
@@ -274,7 +281,7 @@ class MainActivity : Activity() {
 
     override fun onBackPressed() {
         when {
-            overlay != null -> closeOverlay()
+            overlay != null -> if (calibrating && calibratingReturnToSettings) hideProjection() else closeOverlay()
             page != 0 -> show(0)
             !projection.active && Session.state == Session.CONNECTED -> showProjection()
             else -> moveTaskToBack(true)
@@ -616,6 +623,7 @@ class MainActivity : Activity() {
         showProjection()
         openOverlay { modeNavCalibrateOverlay(it, returnToSettingsOnCancel = fromSettings) }
         calibrating = true
+        calibratingReturnToSettings = fromSettings
     }
 
     fun showProjectionHint(msg: String) {
@@ -624,6 +632,7 @@ class MainActivity : Activity() {
 
     fun openOverlay(make: (MainActivity) -> View) {
         calibrating = false
+        calibratingReturnToSettings = false
         if (projection.active) {
             projection.resetTouch()
             projection.hideHint()
@@ -636,6 +645,7 @@ class MainActivity : Activity() {
 
     fun closeOverlay() {
         calibrating = false
+        calibratingReturnToSettings = false
         overlay?.let { root.removeView(it) }
         overlay = null
         overlayMaker = null

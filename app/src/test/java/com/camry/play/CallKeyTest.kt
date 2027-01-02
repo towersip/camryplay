@@ -86,6 +86,7 @@ class CallKeyTest {
             for (mm in intArrayOf(300, 250, 200)) Prefs.clearModeNavPoint(bottom, mm)
         }
         setField(Cast, "modeExpanded", false)
+        setField(Cast, "modeCalibrating", false)
         Video.front = false
         Session.end()
     }
@@ -463,5 +464,116 @@ class CallKeyTest {
         assertNull("退到后台必须关闭标定覆盖层", overlayView())
 
         controller.destroy()
+    }
+
+    @Test
+    fun modeKeyIsInterceptedWithoutInterruptingCalibrationAndBackRespectsOrigin() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        Session.begin("iPhone 16 Pro", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 500L)
+        a.hideProjection()
+        a.show(MainActivity.BASE_PAGE)
+        main.idle()
+
+        fun overlayView(): ViewGroup? =
+            MainActivity::class.java.getDeclaredField("overlay").apply { isAccessible = true }.get(a) as? ViewGroup
+
+        fun projectionActive(): Boolean = MainActivity::class.java.getDeclaredField("projection")
+            .apply { isAccessible = true }.get(a)
+            .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
+
+        setField(Cast, "iap", Handler(Looper.getMainLooper()))
+        val (_, outbox) = attachMockSession(dockBottom = false, widthMm = 250)
+        Prefs[Prefs.BLOCK_MODE] = 2
+
+        // 从设置页进入标定：未标定与已标定状态下按 MODE 键都只能静默拦截，不能发 HID、也不能关闭标定层
+        a.startModeNavCalibration(fromSettings = true)
+        main.idle()
+        assertTrue(Cast.modeCalibrating)
+        assertNotNull(overlayView())
+        assertTrue("未标定标定中按 MODE 键应拦截", Cast.modeKey())
+        Cast.saveModeNavPoint(56, 305)
+        assertTrue("已标定标定中按 MODE 键也应拦截", Cast.modeKey())
+        main.idle()
+        assertNotNull("标定中按 MODE 键不得关闭标定覆盖层", overlayView())
+        outbox.close()
+        assertNull("标定中按 MODE 键不得向手机发送任何 HID 报文", outbox.take(ByteArray(12)))
+
+        // 从设置页进入标定后按硬件返回键：与点击「取消」一致，关闭覆盖层并退回设置页
+        a.onBackPressed()
+        main.idle()
+        assertNull(overlayView())
+        assertFalse(Cast.modeCalibrating)
+        assertFalse("从设置页标定时按返回键应退回设置页", projectionActive())
+
+        // 从投屏快捷面板进入标定后按硬件返回键：仅关闭覆盖层，留在投屏画面
+        a.showProjection()
+        a.startModeNavCalibration(fromSettings = false)
+        main.idle()
+        assertNotNull(overlayView())
+        assertTrue(Cast.modeCalibrating)
+        a.onBackPressed()
+        main.idle()
+        assertNull(overlayView())
+        assertFalse(Cast.modeCalibrating)
+        assertTrue("从投屏标定时按返回键应留在投屏画面", projectionActive())
+
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun modeNavCalibrationHintFitsWithoutClippingAtAllUiSizes() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        Session.begin("iPhone 16 Pro", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 500L)
+        attachMockSession(dockBottom = false, widthMm = 250)
+        val savedSize = Prefs[Prefs.UI_SIZE]
+        val savedBar = Prefs[Prefs.TOP_BAR]
+        try {
+            MainActivity::class.java.getDeclaredField("topBar").apply { isAccessible = true }.setInt(a, 71)
+            Prefs[Prefs.TOP_BAR] = 1
+            for (sz in 1..3) {
+                Prefs[Prefs.UI_SIZE] = sz
+                a.startModeNavCalibration(fromSettings = false)
+                main.idle()
+                val found = ArrayList<View>()
+                a.window.decorView.findViewsWithText(found, "绿色高亮程序坞里的导航图标", View.FIND_VIEWS_WITH_TEXT)
+                val hint = found.firstOrNull { it is TextView } as? TextView
+                assertNotNull("界面大小 $sz 应显示标定引导文案", hint)
+                assertTrue("标定引导文案 maxLines 至少为 3 防大号字裁切", hint!!.maxLines >= 3)
+                assertTrue("标定引导文案行高应完整排布", hint.lineCount <= hint.maxLines)
+                a.closeOverlay()
+                main.idle()
+            }
+        } finally {
+            Prefs[Prefs.UI_SIZE] = savedSize
+            Prefs[Prefs.TOP_BAR] = savedBar
+            main.idle()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun fastReconnectPreservesConnectedPhoneName() {
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            Session.begin("小明的iPhone", 0, false)
+            for (i in 1..Session.STAGES) Session.stageDone(i * 200L)
+            assertEquals(Session.CONNECTED, Session.state)
+            assertEquals("小明的iPhone", Session.phone)
+
+            Cast.onSessionEnd("手机重新连接")
+            Cast.onSession("192.168.50.2")
+            main.idle()
+            assertEquals("快速重连应保留已连接手机名称而非退回 iPhone", "小明的iPhone", Session.phone)
+        } finally {
+            Cast.onSessionEnd("测试结束")
+            main.idle()
+            Session.end()
+        }
     }
 }

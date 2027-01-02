@@ -443,6 +443,7 @@ internal object Bluetooth : IBinder.DeathRecipient {
                     if (casting && SystemClock.uptimeMillis() - cutAt < RESUME_MS) bt?.postDelayed({ if (casting) playOn() }, PLAY_MS)
                 }
                 if (parted == 0) near = here()
+                if (near == 0) serialAborted = false
                 phones()
                 if ((dialing || wanted) && near == 0) closed("手机的蓝牙断开了")
                 else if (port >= 0 && !Cast.live && near == 0 && number(PORT_STATUS, port) != CONNECTED) closed("手机的蓝牙断开了")
@@ -450,7 +451,10 @@ internal object Bluetooth : IBinder.DeathRecipient {
             // 刚配对了新手机也会来，所以只叫上次投屏的那台，不去碰正在配对的
             BONDS -> if (blank && near == 0 && port < 0 && !dialing) greet(Prefs.lastPhone) else phones()
             // 串口连接的结果：第一个数是端口，第二个 0 是连上了
-            PORT_UP -> if (n[1] == 0) opened(n[0]) else closed("手机没有接（${n[1]}）")
+            PORT_UP -> if (n[1] == 0) opened(n[0]) else {
+                serialAborted = false
+                closed("手机没有接（${n[1]}）")
+            }
             PORT_DOWN -> if (again && port < 0 && n[0] == APPLE_PORT) {
                 val retryAsked = againAsked
                 again = false
@@ -1123,9 +1127,10 @@ internal object Bluetooth : IBinder.DeathRecipient {
         }
     }
 
-    /** 等 PORT_DOWN 期间 port 已是 -1，仍要撤销重拨、超时和借用的串口位。 */
+    /** 等 PORT_DOWN 期间 port 已是 -1，仍要撤销重拨、超时和借用的串口位；仅在确有未决拨号时拦截迟到的 PORT_UP。 */
     private fun abandonSerial(why: String) {
-        serialAborted = true
+        offered = 0
+        if (dialing && !again) serialAborted = true
         if (port >= 0) hangUp(why, fail = false)
         else if (dialing || wanted || again) closed(why, fail = false)
     }
@@ -1154,6 +1159,7 @@ internal object Bluetooth : IBinder.DeathRecipient {
         val peer = text(PORT_ADDRESS, p)
         if (serialAborted || again || calling > 0 && !sameDevice(dev, calling) ||
             peer.isNotEmpty() && address.isNotEmpty() && !peer.equals(address, ignoreCase = true)) {
+            serialAborted = false
             call(PORT_DISCONNECT, { it.writeInt(p) }) {}
             Logs.v { "蓝牙：断开已撤销或不属于当前手机的串口" }
             return

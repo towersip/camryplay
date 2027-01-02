@@ -89,8 +89,8 @@ android {
         // 最低版本就是车机的版本：只为这一台车机写。
         minSdk = 25
         targetSdk = 22
-        versionCode = 61
-        versionName = "0.2.23"
+        versionCode = 62
+        versionName = "0.2.24"
         ndk { abiFilters += "armeabi-v7a" }
         // 发版时加 -PdebugPage=false，日志页的硬件自检入口跟随调试开关。
         buildConfigField("boolean", "DEBUG_PAGE", (findProperty("debugPage") != "false").toString())

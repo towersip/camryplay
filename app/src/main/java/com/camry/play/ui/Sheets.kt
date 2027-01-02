@@ -566,7 +566,7 @@ fun modeNavCalibrateOverlay(a: MainActivity, returnToSettingsOnCancel: Boolean =
         19,
         c.mu,
     ).apply {
-        maxLines = 2
+        maxLines = 3
         ellipsize = null
     }
     card.add(hintView, MATCH, WRAP)
