@@ -245,6 +245,7 @@ class AirPlay(
 
     /** 设置修改要等手机重新获取 /info 才生效。按键坐标跟随当前会话上报的布局。 */
     internal val dockBottom: Boolean get() = session?.display?.dockBottom ?: config.dockBottom
+    internal val widthMm: Int get() = session?.display?.widthMm ?: config.widthMm
 
     /** 在 CarPlay 画面 (x, y) 发送一次成对的按下+抬起触控事件（走可靠 FIFO 命令队列，不被移动合帧吞掉）。 */
     fun tap(x: Int, y: Int): Boolean {

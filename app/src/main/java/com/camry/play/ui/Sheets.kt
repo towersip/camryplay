@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.MotionEvent
@@ -12,6 +13,7 @@ import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import com.camry.play.Cast
 import com.camry.play.FlowPage
 import com.camry.play.Hotspot
@@ -226,12 +228,19 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
     /** 上一次往外转的移动是什么时候的。 */
     private var movedAt = 0L
 
+    /** 投屏顶部非阻塞轻提示胶囊（例如 MODE 尚未标定提示），不拦截触摸、定时自动收起。 */
+    private val hintPill: TextView
+    private val clearHint = Runnable { hideHint() }
+
     /** 投屏画面是不是露在最上面。不是的时候不收触摸，切走时立刻释放残留触点。 */
     var active = false
         set(v) {
             if (field == v) return
             field = v
-            if (!v) resetTouch()
+            if (!v) {
+                resetTouch()
+                hideHint()
+            }
         }
 
     init {
@@ -241,6 +250,28 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
         v.holder.setFixedSize(Video.WIDTH, Video.HEIGHT)
         v.holder.addCallback(this)
         addView(v, LayoutParams(MATCH, MATCH))
+        hintPill = ctx.label("", 20, 0xFFF5F5F7.toInt(), 500).apply {
+            background = box(0xE61C1D22.toInt(), ctx.dp(18).toFloat(), maxOf(1, ctx.dp(1)), 0x33FFFFFF)
+            setPadding(ctx.dp(22), ctx.dp(10), ctx.dp(22), ctx.dp(10))
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        put(hintPill, WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL, mt = 18)
+    }
+
+    /** 在投屏顶部展示短时轻提示，不打断正常 CarPlay 触控。 */
+    fun showHint(msg: String) {
+        if (!active) return
+        hintPill.removeCallbacks(clearHint)
+        hintPill.text = msg
+        hintPill.visibility = View.VISIBLE
+        hintPill.postDelayed(clearHint, 3500L)
+    }
+
+    fun hideHint() {
+        hintPill.removeCallbacks(clearHint)
+        hintPill.visibility = View.GONE
     }
 
     /** 清空三指手势并向手机发送全部抬起，防止隐藏、失焦或取消后残留幽灵触点。 */
@@ -258,6 +289,7 @@ class Projection(ctx: Context, private val onQuick: () -> Unit) : FrameLayout(ct
 
     override fun onDetachedFromWindow() {
         resetTouch()
+        hideHint()
         super.onDetachedFromWindow()
     }
 
@@ -373,6 +405,11 @@ fun quickSheet(a: MainActivity): View {
         a.hideProjection()
         a.show(1)
     }, WRAP, 62)
+    if (Prefs[Prefs.BLOCK_MODE] == 2) {
+        foot.addZ(a.btn("标定导航位", R.drawable.ic_nav, Btn.CTL2) {
+            a.startModeNavCalibration()
+        }, WRAP, 62)
+    }
     foot.space()
     var armed = false
     val hint = foot.add(a.label("3 秒后自动取消", 20, c.mu))
@@ -398,5 +435,156 @@ fun quickSheet(a: MainActivity): View {
     sheet.add(foot, MATCH, WRAP, mt = 18)
     f.put(sheet, MATCH, WRAP, Gravity.TOP, ml = 28, mt = 14, mr = 28)
     f.whileAttached({}, { off.removeCallbacks(disarm) })
+    return f
+}
+
+/** 程序坞导航位标定的合法边界（按 1280×720 CarPlay 坐标系），覆盖小/中/大界面与 iOS 18/26 3~4 图标布局，同时拦住主画面误点。 */
+internal const val MODE_DOCK_LEFT_MAX_X = 200
+internal const val MODE_DOCK_BOTTOM_MIN_Y = 520
+
+/**
+ * 投屏画面上的程序坞导航位触屏标定层：
+ * 高亮当前 CarPlay 程序坞区域（左侧或底部），其余主画面轻度压暗；
+ * 用户可反复点按程序坞里的导航图标（高德/百度/地图）微调绿色圆环位置，点击「确认保存」后才写入并关闭，不会自动消失。
+ */
+fun modeNavCalibrateOverlay(a: MainActivity, returnToSettingsOnCancel: Boolean = false): View {
+    val c = Theme.c
+    val dockBottom = Cast.modeDockBottom()
+    val edgeName = if (dockBottom) "底部" else "左侧"
+    val f = FrameLayout(a)
+
+    val existing = Cast.modeNavPoint()
+    var pending: Pair<Int, Int>? = null
+
+    lateinit var titleView: TextView
+    lateinit var hintView: TextView
+    lateinit var confirmBtn: Btn
+
+    fun syncConfirm() {
+        val pt = pending
+        confirmBtn.set("确认保存", 0, if (pt != null) Btn.PRI else Btn.OFF)
+    }
+
+    val touchLayer = object : View(a) {
+        private val dimPaint = Paint().apply { color = 0x66000000 }
+        private val zoneFill = Paint().apply { color = 0x1A30D158 }
+        private val zoneBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = c.ok
+            style = Paint.Style.STROKE
+            strokeWidth = a.dpf(3f)
+        }
+        private val markerRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = a.dpf(3f)
+        }
+        private val markerFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val rect = RectF()
+        private var downId = -1
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            if (dockBottom) {
+                val splitY = h * MODE_DOCK_BOTTOM_MIN_Y / Video.HEIGHT
+                rect.set(0f, 0f, w, splitY)
+                canvas.drawRect(rect, dimPaint)
+                rect.set(0f, splitY, w, h)
+                canvas.drawRect(rect, zoneFill)
+                canvas.drawLine(0f, splitY, w, splitY, zoneBorder)
+            } else {
+                val splitX = w * MODE_DOCK_LEFT_MAX_X / Video.WIDTH
+                rect.set(splitX, 0f, w, h)
+                canvas.drawRect(rect, dimPaint)
+                rect.set(0f, 0f, splitX, h)
+                canvas.drawRect(rect, zoneFill)
+                canvas.drawLine(splitX, 0f, splitX, h, zoneBorder)
+            }
+            val pt = pending ?: existing ?: return
+            val cx = pt.first * w / Video.WIDTH
+            val cy = pt.second * h / Video.HEIGHT
+            val color = if (pending != null) c.ok else 0xB3FFFFFF.toInt()
+            markerRing.color = color
+            markerFill.color = color
+            canvas.drawCircle(cx, cy, a.dpf(22f), markerRing)
+            canvas.drawCircle(cx, cy, a.dpf(6f), markerFill)
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> downId = e.getPointerId(0)
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> downId = -1
+                MotionEvent.ACTION_UP -> {
+                    val idx = e.actionIndex
+                    if (downId < 0 || e.getPointerId(idx) != downId || width <= 0 || height <= 0) {
+                        downId = -1
+                        return true
+                    }
+                    downId = -1
+                    val px = (e.getX(idx) * Video.WIDTH / width).toInt().coerceIn(0, Video.WIDTH - 1)
+                    val py = (e.getY(idx) * Video.HEIGHT / height).toInt().coerceIn(0, Video.HEIGHT - 1)
+                    val inDock = if (dockBottom) py >= MODE_DOCK_BOTTOM_MIN_Y else px <= MODE_DOCK_LEFT_MAX_X
+                    if (!inDock) {
+                        hintView.text = "点到主画面了，请点击${edgeName}高亮程序坞里的导航图标"
+                        hintView.setTextColor(c.warnTx)
+                        return true
+                    }
+                    pending = px to py
+                    titleView.text = "确认程序坞导航位"
+                    titleView.setTextColor(c.okTx)
+                    hintView.text = "已选坐标 ($px, $py)，可继续点按微调，确认后点击「确认保存」"
+                    hintView.setTextColor(c.mu)
+                    syncConfirm()
+                    invalidate()
+                }
+            }
+            return true
+        }
+    }
+    f.put(touchLayer)
+
+    // 浮层提示卡固定放在右上角，绝不遮挡左侧或底部程序坞。
+    val card = a.col(12)
+    card.background = box(c.pop, a.dp(20).toFloat(), maxOf(1, a.dp(1)), c.cardBd)
+    card.setPadding(a.dp(26), a.dp(20), a.dp(26), a.dp(20))
+    card.isClickable = true
+    card.elevateCard(4f)
+
+    val head = a.row(12)
+    head.addZ(a.icon(R.drawable.ic_nav, c.ok), 26, 26)
+    titleView = head.add(a.label("标定程序坞导航位", 24, c.tx, 600), 0, WRAP, 1f)
+    card.add(head, MATCH, WRAP)
+
+    hintView = a.label(
+        if (existing != null) {
+            "当前已标定 (${existing.first}, ${existing.second})，请点击${edgeName}高亮程序坞重选，再点「确认保存」"
+        } else {
+            "请点击${edgeName}绿色高亮程序坞里的导航图标（高德 / 百度 / 地图），再点「确认保存」"
+        },
+        19,
+        c.mu,
+    ).apply {
+        maxLines = 2
+        ellipsize = null
+    }
+    card.add(hintView, MATCH, WRAP)
+
+    val actions = a.row(12)
+    actions.space()
+    actions.addZ(a.btn("取消", 0, Btn.CTL2) {
+        if (returnToSettingsOnCancel) a.hideProjection() else a.closeOverlay()
+    }, WRAP, 50)
+    confirmBtn = a.btn("确认保存", 0, Btn.OFF) {
+        val pt = pending ?: return@btn
+        Cast.saveModeNavPoint(pt.first, pt.second)
+        a.closeOverlay()
+        a.showProjectionHint("已保存程序坞导航位 (${pt.first}, ${pt.second})，按 MODE 键即可切换")
+    }
+    actions.addZ(confirmBtn, WRAP, 50)
+    card.add(actions, MATCH, WRAP, mt = 4)
+
+    f.put(card, 580, WRAP, Gravity.TOP or Gravity.END, mt = 24, mr = 28)
     return f
 }

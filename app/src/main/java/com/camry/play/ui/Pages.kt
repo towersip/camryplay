@@ -826,6 +826,44 @@ fun basePage(a: MainActivity): Page {
     val c = Theme.c
     val h = 84
     val body = a.col(16)
+    var navSubView: TextView? = null
+    val calBtn = a.btn("投屏标定", R.drawable.ic_nav, Btn.CTL) { a.startModeNavCalibration(fromSettings = true) }.apply {
+        minimumHeight = a.zdp(52)
+    }
+    lateinit var clearCalBtn: Btn
+    fun syncNavRow() {
+        val pt = Cast.modeNavPoint()
+        val connected = Session.state == Session.CONNECTED
+        val dockLabel = if (Cast.modeDockBottom()) "底部" else "左侧"
+        navSubView?.text = if (pt != null) {
+            "已标定（${dockLabel}程序坞 ${pt.first}, ${pt.second}）· 改界面大小或程序坞方向需重标"
+        } else {
+            "未标定（未标定时按 MODE 仅发原生主屏键，不误点应用）"
+        }
+        clearCalBtn.visibility = if (pt != null) View.VISIBLE else View.GONE
+        calBtn.set(
+            when {
+                !connected -> "连接后标定"
+                pt != null -> "重新标定"
+                else -> "投屏标定"
+            },
+            R.drawable.ic_nav,
+            when {
+                !connected -> Btn.OFF
+                pt != null -> Btn.CTL
+                else -> Btn.PRI
+            },
+        )
+    }
+    clearCalBtn = a.btn("清除", 0, Btn.CTL2) {
+        Cast.clearModeNavPoint()
+        syncNavRow()
+    }.apply { minimumHeight = a.zdp(52) }
+    val navControls = a.row(10).apply {
+        addZ(clearCalBtn, WRAP, 52)
+        addZ(calBtn, WRAP, 52)
+    }
+    var navRow = emptyList<View>()
     body.add(
         a.sectionCard("启动与连接") {
             setting("开机自启", "车机上电后自动打开并挡住原厂桌面", a.toggle(Prefs.AUTO_START), true, h)
@@ -833,11 +871,41 @@ fun basePage(a: MainActivity): Page {
             setting("有线连接", "插上 iPhone 自动走有线；无线投屏时插线只充电", a.toggle(Prefs.WIRED), h = h)
             setting("热点频段", "5 GHz 40 MHz 更流畅抗干扰，重连生效", a.choice(Prefs.BAND, arrayOf("5 GHz", "2.4 GHz")), h = h)
             setting("投屏时断开蓝牙", "避免来电时原厂蓝牙电话页面盖住 CarPlay", a.toggle(Prefs.STAY_CUT), h = h)
-            setting("方向盘 MODE 键", "全屏/分屏会交替点按地图区域和发送主屏键", a.choice(Prefs.BLOCK_MODE, arrayOf("不拦截", "仅拦截", "全屏/分屏")), h = h)
+            setting(
+                "方向盘 MODE 键",
+                "全屏/分屏会交替点击已标定的程序坞导航位与原生主屏键",
+                Segmented(a, arrayOf("不拦截", "仅拦截", "全屏/分屏"), Prefs[Prefs.BLOCK_MODE]) { v ->
+                    Prefs[Prefs.BLOCK_MODE] = v
+                    for (view in navRow) view.visibility = if (v == 2) View.VISIBLE else View.GONE
+                    if (v == 2) syncNavRow()
+                },
+                h = h,
+            )
+            setting("程序坞导航位", "", navControls, h = h)
+            navRow = listOf(getChildAt(childCount - 2), getChildAt(childCount - 1))
+            val lastNavRow = getChildAt(childCount - 1) as LinearLayout
+            navSubView = (lastNavRow.getChildAt(0) as LinearLayout).getChildAt(1) as TextView
+            if (Prefs[Prefs.BLOCK_MODE] != 2) for (view in navRow) view.visibility = View.GONE
         },
         MATCH,
         WRAP,
     )
+    val onSession = Runnable { if (body.isAttachedToWindow) syncNavRow() }
+    val onPrefNav: (com.camry.play.Pref) -> Unit = {
+        if ((it === Prefs.MODE_NAV || it === Prefs.DOCK || it === Prefs.UI_SIZE) && body.isAttachedToWindow) syncNavRow()
+    }
+    body.whileAttached(
+        {
+            Session.listen(onSession)
+            Prefs.listen(onPrefNav)
+            syncNavRow()
+        },
+        {
+            Session.unlisten(onSession)
+            Prefs.unlisten(onPrefNav)
+        },
+    )
+    syncNavRow()
 
     val warnBadge = a.label("卸载 CamryPlay 前请先关闭", 16, c.warnTx, 600).apply {
         background = box(c.warnBg, a.dp(12).toFloat())

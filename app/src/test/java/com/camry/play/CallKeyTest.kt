@@ -2,16 +2,23 @@ package com.camry.play
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
 import com.camry.play.carplay.AirPlay
 import com.camry.play.carplay.Iap2Session
 import com.camry.play.carplay.Identity
 import com.camry.play.carplay.Info
 import com.camry.play.carplay.Outbox
 import com.camry.play.carplay.Plist
+import com.camry.play.ui.quickSheet
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +29,7 @@ import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Socket
+import java.time.Duration
 
 /**
  * 方向盘电话键与触屏媒体控制全场景校验：
@@ -36,11 +44,11 @@ class CallKeyTest {
         target.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(target, value)
     }
 
-    private fun config(dockBottom: Boolean) =
-        Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, 250, 60, null, "Toyota", dockBottom = dockBottom)
+    private fun config(dockBottom: Boolean, widthMm: Int = 250) =
+        Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, widthMm, 60, null, "Toyota", dockBottom = dockBottom)
 
-    private fun attachMockSession(dockBottom: Boolean = false): Pair<AirPlay, Outbox> {
-        val cfg = config(dockBottom)
+    private fun attachMockSession(dockBottom: Boolean = false, widthMm: Int = 250): Pair<AirPlay, Outbox> {
+        val cfg = config(dockBottom, widthMm)
         val id = Identity(ByteArray(32), ByteArray(64), "AA:BB:CC:DD:EE:FF")
         val air = AirPlay(cfg, id, Cast, Chip.mfi, { ByteArray(it) }, Cast)
         val fakeSock = object : Socket() {
@@ -63,6 +71,7 @@ class CallKeyTest {
         setField(Cast, "iap", null)
         setField(Cast, "call", Iap2Session.NO_CALL)
         setField(Audio, "inCall", false)
+        Cast.onModeNeedCalibration = null
         Car.title = ""
         Car.artist = ""
         Car.album = ""
@@ -72,6 +81,10 @@ class CallKeyTest {
         Prefs[Prefs.DOUBLE_PAUSE] = 0
         Prefs[Prefs.BLOCK_MODE] = 0
         Prefs[Prefs.DOCK] = 0
+        Prefs[Prefs.UI_SIZE] = 2
+        for (bottom in booleanArrayOf(false, true)) {
+            for (mm in intArrayOf(300, 250, 200)) Prefs.clearModeNavPoint(bottom, mm)
+        }
         setField(Cast, "modeExpanded", false)
         Video.front = false
         Session.end()
@@ -204,14 +217,15 @@ class CallKeyTest {
     }
 
     @Test
-    fun modeKeySupportsOffBlockAndFullscreenSplitToggle() {
+    fun modeKeySupportsOffBlockAndCalibratedDockNavToggle() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
         Session.begin("iPhone 16 Pro", 0)
         for (i in 1..Session.STAGES) Session.stageDone(i * 500L)
         a.hideProjection()
         a.show(MainActivity.BASE_PAGE)
-        shadowOf(Looper.getMainLooper()).idle()
+        main.idle()
 
         setField(Cast, "iap", Handler(Looper.getMainLooper()))
         val (_, outbox) = attachMockSession()
@@ -226,15 +240,31 @@ class CallKeyTest {
         outbox.close()
         assertEquals(null, outbox.take(ByteArray(12)))
 
-        // 队列已关时仍要拦下 MODE，但发送失败不能改变下一次的方向。
+        // 2 = 全屏/分屏，未标定时绝不盲点主内容区（避免九宫格误开播客），仅安全发送原生 AC Home 并提示标定
+        val (air0, uncalBox) = attachMockSession(dockBottom = false, widthMm = 250)
         Prefs[Prefs.BLOCK_MODE] = 2
         assertTrue(Cast.modeKey())
+        val uncalPress = Plist.decode(uncalBox.take(ByteArray(12))!!) as Map<*, *>
+        val uncalRelease = Plist.decode(uncalBox.take(ByteArray(12))!!) as Map<*, *>
+        assertEquals(Info.MEDIA, uncalPress["uuid"])
+        assertEquals(Info.KEY_HOME, (uncalPress["hidReport"] as ByteArray)[0].toInt())
+        assertEquals(Info.KEY_NONE, (uncalRelease["hidReport"] as ByteArray)[0].toInt())
+        main.idle()
+        val hints = ArrayList<View>()
+        a.window.decorView.findViewsWithText(hints, "未标定程序坞导航位", View.FIND_VIEWS_WITH_TEXT)
+        assertTrue("未标定时应在投屏顶部显示非阻塞标定提示", hints.any { it.visibility == View.VISIBLE })
 
-        // 重新挂新队列测试 2 = 全屏/分屏 双向交替切换
-        val (air, box) = attachMockSession()
+        // 队列已关时仍拦下 MODE，但发送失败不能改变下一次方向。
+        Cast.saveModeNavPoint(56, 305)
+        uncalBox.close()
+        assertTrue(Cast.modeKey())
+        assertFalse(air0.dockBottom)
+
+        // 重新挂新队列测试已标定后的双向交替切换（左侧程序坞 250mm）
+        val (air, box) = attachMockSession(dockBottom = false, widthMm = 250)
         Prefs[Prefs.DOCK] = 0
 
-        // 第 1 次按下：模拟点击左侧分屏地图区 (450, 360) 展开整屏
+        // 第 1 次按下：点击已标定的左侧程序坞导航位 (56, 305) 展开全屏导航
         assertTrue(Cast.modeKey())
         val down1 = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
         val up1 = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
@@ -245,8 +275,8 @@ class CallKeyTest {
         assertEquals(12, rDown1.size)
         assertEquals(1, rDown1[1].toInt())
         assertEquals(0, rUp1[1].toInt())
-        assertEquals(450, (rDown1[2].toInt() and 0xff) or ((rDown1[3].toInt() and 0xff) shl 8))
-        assertEquals(360, (rDown1[4].toInt() and 0xff) or ((rDown1[5].toInt() and 0xff) shl 8))
+        assertEquals(56, (rDown1[2].toInt() and 0xff) or ((rDown1[3].toInt() and 0xff) shl 8))
+        assertEquals(305, (rDown1[4].toInt() and 0xff) or ((rDown1[5].toInt() and 0xff) shl 8))
 
         // 第 2 次按下：发送原生 HID Home 键（序号 7 = AC Home 0x0223）回分屏
         assertTrue(Cast.modeKey())
@@ -256,18 +286,47 @@ class CallKeyTest {
         assertEquals(Info.KEY_HOME, (homePress["hidReport"] as ByteArray)[0].toInt())
         assertEquals(Info.KEY_NONE, (homeRelease["hidReport"] as ByteArray)[0].toInt())
 
-        // 改了程序坞设置但手机还没重连，仍使用上次上报的位置。
+        // 改了程序坞或界面大小设置但手机还没重连，仍使用当前会话上报的布局与对应标定。
         Prefs[Prefs.DOCK] = 1
-        air.config = config(dockBottom = true)
+        Prefs[Prefs.UI_SIZE] = 3
+        air.config = config(dockBottom = true, widthMm = 200)
         assertFalse(air.dockBottom)
-        // 新会话才使用底部程序坞坐标 (380, 310)。
-        val (_, bottomBox) = attachMockSession(dockBottom = true)
+        assertEquals(250, air.widthMm)
         assertTrue(Cast.modeKey())
-        val down3 = Plist.decode(bottomBox.take(ByteArray(12))!!) as Map<*, *>
+        val stillLeft = Plist.decode(box.take(ByteArray(12))!!) as Map<*, *>
+        box.take(ByteArray(12))
+        val rStill = stillLeft["hidReport"] as ByteArray
+        assertEquals(56, (rStill[2].toInt() and 0xff) or ((rStill[3].toInt() and 0xff) shl 8))
+        assertEquals(305, (rStill[4].toInt() and 0xff) or ((rStill[5].toInt() and 0xff) shl 8))
+
+        // 新会话切到底部程序坞且未标定时，不得误用左侧坐标，应安全退回原生 AC Home。
+        val (_, bottomBox) = attachMockSession(dockBottom = true, widthMm = 250)
+        assertTrue(Cast.modeKey())
+        val fallbackBottom = Plist.decode(bottomBox.take(ByteArray(12))!!) as Map<*, *>
         bottomBox.take(ByteArray(12))
-        val rDown3 = down3["hidReport"] as ByteArray
-        assertEquals(380, (rDown3[2].toInt() and 0xff) or ((rDown3[3].toInt() and 0xff) shl 8))
-        assertEquals(310, (rDown3[4].toInt() and 0xff) or ((rDown3[5].toInt() and 0xff) shl 8))
+        assertEquals(Info.MEDIA, fallbackBottom["uuid"])
+        assertEquals(Info.KEY_HOME, (fallbackBottom["hidReport"] as ByteArray)[0].toInt())
+
+        // 标定底部程序坞 (280, 668) 后，点击底部坐标
+        Cast.saveModeNavPoint(280, 668)
+        assertTrue(Cast.modeKey())
+        val downBottom = Plist.decode(bottomBox.take(ByteArray(12))!!) as Map<*, *>
+        bottomBox.take(ByteArray(12))
+        val rBottom = downBottom["hidReport"] as ByteArray
+        assertEquals(280, (rBottom[2].toInt() and 0xff) or ((rBottom[3].toInt() and 0xff) shl 8))
+        assertEquals(668, (rBottom[4].toInt() and 0xff) or ((rBottom[5].toInt() and 0xff) shl 8))
+
+        // 不同界面大小（200mm）独立存储，未标定时不串用 250mm 坐标；切回左侧 250mm 仍保留原标定
+        val (_, largeBox) = attachMockSession(dockBottom = false, widthMm = 200)
+        assertNull(Cast.modeNavPoint())
+        assertTrue(Cast.modeKey())
+        val fallbackLarge = Plist.decode(largeBox.take(ByteArray(12))!!) as Map<*, *>
+        largeBox.take(ByteArray(12))
+        assertEquals(Info.MEDIA, fallbackLarge["uuid"])
+        assertEquals(Info.KEY_HOME, (fallbackLarge["hidReport"] as ByteArray)[0].toInt())
+
+        attachMockSession(dockBottom = false, widthMm = 250)
+        assertEquals(56 to 305, Cast.modeNavPoint())
 
         // 验证 HID 描述符包含 0x0223 (AC Home) 且最大序号 >= 7
         val desc = Info.MEDIA_DESCRIPTOR
@@ -277,5 +336,132 @@ class CallKeyTest {
         assertTrue("MEDIA_DESCRIPTOR 必须声明 AC Home (0x0223)", hasAcHome)
 
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun modeNavCalibrationOverlayRejectsMainAreaAndSavesDockTap() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a = controller.get()
+        val main = shadowOf(Looper.getMainLooper())
+        Session.begin("iPhone 16 Pro", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 500L)
+        a.hideProjection()
+        a.show(MainActivity.BASE_PAGE)
+        main.idle()
+
+        attachMockSession(dockBottom = false, widthMm = 250)
+
+        fun findExact(text: String): List<View> {
+            val out = ArrayList<View>()
+            a.window.decorView.findViewsWithText(out, text, View.FIND_VIEWS_WITH_TEXT)
+            return out.filter { it is TextView && it.text.toString() == text }
+        }
+
+        fun findContaining(text: String): List<View> {
+            val out = ArrayList<View>()
+            a.window.decorView.findViewsWithText(out, text, View.FIND_VIEWS_WITH_TEXT)
+            return out.filter { it is TextView && it.visibility == View.VISIBLE }
+        }
+
+        fun clickAncestor(v: View) {
+            var cur: View? = v
+            while (cur != null && !cur.isClickable) cur = cur.parent as? View
+            assertTrue("找不到可点击父容器", cur != null && cur.performClick())
+            main.idle()
+        }
+
+        fun overlayView(): ViewGroup? =
+            MainActivity::class.java.getDeclaredField("overlay").apply { isAccessible = true }.get(a) as? ViewGroup
+
+        fun tapOn(v: View, x: Float, y: Float) {
+            val t = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0)
+            val up = MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_UP, x, y, 0)
+            v.dispatchTouchEvent(down)
+            v.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+            main.idle()
+        }
+
+        // 默认不拦截时隐藏「程序坞导航位」子行；切到「全屏/分屏」后立即显示
+        assertTrue("未开启全屏/分屏时隐藏标定行", findExact("程序坞导航位").isEmpty())
+        clickAncestor(findExact("全屏/分屏").first())
+        assertEquals(2, Prefs[Prefs.BLOCK_MODE])
+        assertTrue("开启全屏/分屏后显示标定行", findExact("程序坞导航位").isNotEmpty())
+        assertTrue("未标定时显示投屏标定按钮", findExact("投屏标定").isNotEmpty())
+
+        // 点「投屏标定」进入投屏并打开标定覆盖层
+        clickAncestor(findExact("投屏标定").first())
+        val ov = overlayView()
+        assertNotNull("应打开程序坞标定覆盖层", ov)
+        val touchLayer = ov!!.getChildAt(0)
+
+        // 误点主画面九宫格播客位置 (450, 360)：必须拒绝且不保存
+        tapOn(touchLayer, 450f, 360f)
+        assertNull("主画面点击不得保存为程序坞导航位", Cast.modeNavPoint())
+        assertNotNull("误点主画面后覆盖层保持打开供重选", overlayView())
+        assertTrue("应提示点到主画面", findContaining("点到主画面了").isNotEmpty())
+
+        // 点一下左侧程序坞 (40, 260)：先预览不自动关闭、不提前保存，可继续微调
+        tapOn(touchLayer, 40f, 260f)
+        main.idleFor(Duration.ofMillis(1500))
+        assertNotNull("点选后不得自动消失，必须等用户点确认保存", overlayView())
+        assertNull("未点确认保存前不得写入坐标", Cast.modeNavPoint())
+        assertTrue("应显示已选坐标供核对", findContaining("40, 260").isNotEmpty())
+
+        // 再次点左侧程序坞高德导航图标 (56, 305) 微调，然后点「确认保存」才保存并关闭
+        tapOn(touchLayer, 56f, 305f)
+        assertTrue("微调后应刷新待确认坐标", findContaining("56, 305").isNotEmpty())
+        clickAncestor(findExact("确认保存").first())
+        assertEquals(56 to 305, Cast.modeNavPoint())
+        assertNull("点击确认保存后应关闭标定层", overlayView())
+        assertTrue("保存后应在投屏顶部提示已保存", findContaining("已保存程序坞导航位 (56, 305)").isNotEmpty())
+
+        // 退回设置页：状态已实时刷新为已标定，且点「清除」可重置
+        a.hideProjection()
+        main.idle()
+        assertTrue("设置页应实时显示已标定坐标", findContaining("56, 305").isNotEmpty())
+        clickAncestor(findExact("清除").first())
+        assertNull("点清除后标定坐标应为空", Cast.modeNavPoint())
+        assertTrue("清除后恢复未标定说明", findContaining("未标定").isNotEmpty())
+
+        // 从设置页点「投屏标定」后点「取消」：不保存并退回设置页
+        clickAncestor(findExact("投屏标定").first())
+        assertNotNull(overlayView())
+        tapOn(overlayView()!!.getChildAt(0), 50f, 300f)
+        clickAncestor(findExact("取消").first())
+        assertNull("点取消不得保存坐标", Cast.modeNavPoint())
+        assertNull(overlayView())
+        val projActive = MainActivity::class.java.getDeclaredField("projection").apply { isAccessible = true }.get(a)
+            .let { it.javaClass.getMethod("getActive").invoke(it) as Boolean }
+        assertFalse("从设置页进入标定后点取消应退回设置页", projActive)
+
+        // 底部程序坞布局：快捷面板入口打开标定，拒绝主画面 (380, 310)，接受底部程序坞 (280, 668) 并手动确认保存
+        attachMockSession(dockBottom = true, widthMm = 250)
+        a.showProjection()
+        a.openOverlay(::quickSheet)
+        main.idle()
+        clickAncestor(findExact("标定导航位").first())
+        val ovBottom = overlayView()
+        assertNotNull(ovBottom)
+        val bottomTouch = ovBottom!!.getChildAt(0)
+        tapOn(bottomTouch, 380f, 310f)
+        assertNull("底部程序坞模式不得接受主画面坐标", Cast.modeNavPoint())
+        tapOn(bottomTouch, 280f, 668f)
+        assertNotNull("底部点选后同样需手动确认", overlayView())
+        clickAncestor(findExact("确认保存").first())
+        assertEquals(280 to 668, Cast.modeNavPoint())
+        assertNull(overlayView())
+
+        // 切到后台 onStop 时若标定层仍打开，必须自动关闭
+        a.startModeNavCalibration()
+        main.idle()
+        assertNotNull(overlayView())
+        controller.pause().stop()
+        main.idle()
+        assertNull("退到后台必须关闭标定覆盖层", overlayView())
+
+        controller.destroy()
     }
 }

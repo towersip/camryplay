@@ -38,6 +38,7 @@ import com.camry.play.ui.icon
 import com.camry.play.ui.label
 import com.camry.play.ui.logPage
 import com.camry.play.ui.mediaPage
+import com.camry.play.ui.modeNavCalibrateOverlay
 import com.camry.play.ui.naviPage
 import com.camry.play.ui.phonesSheet
 import com.camry.play.ui.pressable
@@ -167,6 +168,9 @@ class MainActivity : Activity() {
         }
         Cast.onShow = Runnable { showProjection() }
         Cast.onLeave = Runnable { hideProjection() }
+        Cast.onModeNeedCalibration = Runnable {
+            if (overlay == null) projection.showHint("未标定程序坞导航位，已切主屏 · 三指下滑可标定")
+        }
         Session.listen(onSession)
         Prefs.listen(onPref)
         Car.onNight = onNight
@@ -239,10 +243,14 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    private var calibrating = false
+
     override fun onStop() {
-        // 切离前台（例如按 Home、倒车影像、原厂收音机）时立即停掉手机传包端口，防止后台长期监听 8990
+        // 切离前台（例如按 Home、倒车影像、原厂收音机）时立即停掉手机传包端口，防止后台长期监听 8990；同时退出标定覆盖层
         if (overlayMaker == ::uploadSheet) {
             UpdateUploadServer.stop()
+            closeOverlay()
+        } else if (calibrating) {
             closeOverlay()
         }
         super.onStop()
@@ -255,6 +263,7 @@ class MainActivity : Activity() {
         Car.clearDuck()
         Cast.onShow = null
         Cast.onLeave = null
+        Cast.onModeNeedCalibration = null
         super.onDestroy()
     }
 
@@ -602,7 +611,23 @@ class MainActivity : Activity() {
         closeOverlay()
     }
 
+    fun startModeNavCalibration(fromSettings: Boolean = false) {
+        if (Session.state != Session.CONNECTED) return
+        showProjection()
+        openOverlay { modeNavCalibrateOverlay(it, returnToSettingsOnCancel = fromSettings) }
+        calibrating = true
+    }
+
+    fun showProjectionHint(msg: String) {
+        projection.showHint(msg)
+    }
+
     fun openOverlay(make: (MainActivity) -> View) {
+        calibrating = false
+        if (projection.active) {
+            projection.resetTouch()
+            projection.hideHint()
+        }
         overlay?.let { root.removeView(it) }
         overlayMaker = make
         overlay = make(this)
@@ -610,6 +635,7 @@ class MainActivity : Activity() {
     }
 
     fun closeOverlay() {
+        calibrating = false
         overlay?.let { root.removeView(it) }
         overlay = null
         overlayMaker = null

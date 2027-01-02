@@ -77,6 +77,9 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     /** 用户在手机的 CarPlay 主屏上点了回车机的图标。主线程上调。 */
     var onLeave: Runnable? = null
 
+    /** MODE 键设为全屏/分屏但当前布局尚未标定程序坞导航位时触发。主线程上调。 */
+    var onModeNeedCalibration: Runnable? = null
+
     // 隧道里的 iAP2：会话期间有一个自己的线程，收到的字节和定时器都在它上面跑
     private var iapThread: HandlerThread? = null
 
@@ -382,15 +385,45 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         return true
     }
 
-    /** MODE 键切换 CarPlay 整屏/分屏的交替状态：false 下次点分屏地图区展开整屏，true 下次发原生 Home 键回分屏。 */
+    /** MODE 键切换 CarPlay 导航全屏/分屏的交替状态：false 下次点已标定的程序坞导航位，true 下次发原生 Home 键回分屏。 */
     @Volatile
     private var modeExpanded = false
+
+    /** 当前投屏会话生效的程序坞位置；未连接时取当前设置。 */
+    internal fun modeDockBottom(): Boolean = air?.dockBottom ?: Prefs.on(Prefs.DOCK)
+
+    /** 当前投屏会话生效的屏幕物理宽度（毫米）；未连接时取当前设置。 */
+    internal fun modeWidthMm(): Int = air?.widthMm ?: WIDTH_MM[(Prefs[Prefs.UI_SIZE] - 1).coerceIn(0, 2)]
+
+    /** 当前 CarPlay 布局下标定的程序坞导航图标像素坐标；未标定时返回 null。 */
+    internal fun modeNavPoint(): Pair<Int, Int>? = Prefs.modeNavPoint(modeDockBottom(), modeWidthMm())
+
+    /** 保存当前布局的程序坞导航图标坐标，并复位交替状态使下次按 MODE 优先打开全屏导航。 */
+    internal fun saveModeNavPoint(x: Int, y: Int) {
+        val dockBottom = modeDockBottom()
+        val widthMm = modeWidthMm()
+        val cx = x.coerceIn(0, Video.WIDTH - 1)
+        val cy = y.coerceIn(0, Video.HEIGHT - 1)
+        Prefs.setModeNavPoint(dockBottom, widthMm, cx, cy)
+        modeExpanded = false
+        Logs.core("已标定 MODE 程序坞导航位：($cx, $cy)（${if (dockBottom) "底部" else "左侧"}程序坞）")
+    }
+
+    /** 清除当前布局的程序坞导航图标标定。 */
+    internal fun clearModeNavPoint() {
+        val dockBottom = modeDockBottom()
+        val widthMm = modeWidthMm()
+        Prefs.clearModeNavPoint(dockBottom, widthMm)
+        modeExpanded = false
+        Logs.core("已清除当前布局的 MODE 程序坞导航位标定")
+    }
 
     /**
      * 方向盘 MODE 键按下：
      * - 0 不拦截：交还原厂切音源；
      * - 1 仅拦截：在前台或投屏时拦下，避免切走音源打断音乐；
-     * - 2 全屏/分屏：拦下；投屏中按一下点按分屏左侧地图区展开整屏（兼容高德/百度/苹果地图），再按一下发原生 HID Home 键（0x0223）回分屏。
+     * - 2 全屏/分屏：拦下；若当前布局已标定程序坞导航位，交替点击该常驻导航图标（兼容高德/百度/苹果地图且九宫格不误触）与发送原生 HID Home 键（0x0223）回分屏；
+     *   若尚未标定，则仅安全发送原生 HID Home 键并提示用户标定，绝不盲点主内容区。
      * 返回 false 还给车机。
      */
     fun modeKey(): Boolean {
@@ -399,18 +432,28 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         if (mode == 2 && iap != null && Session.state == Session.CONNECTED) {
             val a = air
             if (a != null) {
-                val toFull = !modeExpanded
-                val ok = if (toFull) {
-                    val dockBottom = a.dockBottom
-                    a.tap(if (dockBottom) 380 else 450, if (dockBottom) 310 else 360)
+                val pt = Prefs.modeNavPoint(a.dockBottom, a.widthMm)
+                if (pt == null) {
+                    if (a.homeKey()) {
+                        modeExpanded = false
+                        showCarPlayScreen()
+                        val owner = iap
+                        main.post { if (iap === owner) onModeNeedCalibration?.run() }
+                        Logs.core("方向盘 MODE 键按下，尚未标定程序坞导航位，已发送 CarPlay 原生主屏键")
+                        return true
+                    }
                 } else {
-                    a.homeKey()
-                }
-                if (ok) {
-                    modeExpanded = toFull
-                    showCarPlayScreen()
-                    Logs.core(if (toFull) "方向盘 MODE 键按下，展开 CarPlay 整屏" else "方向盘 MODE 键按下，切回 CarPlay 分屏")
-                    return true
+                    val toFull = !modeExpanded
+                    val ok = if (toFull) a.tap(pt.first, pt.second) else a.homeKey()
+                    if (ok) {
+                        modeExpanded = toFull
+                        showCarPlayScreen()
+                        Logs.core(
+                            if (toFull) "方向盘 MODE 键按下，点击程序坞导航位 (${pt.first}, ${pt.second}) 展开全屏"
+                            else "方向盘 MODE 键按下，切回 CarPlay 分屏",
+                        )
+                        return true
+                    }
                 }
             }
         }

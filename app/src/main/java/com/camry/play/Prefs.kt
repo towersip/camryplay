@@ -29,7 +29,7 @@ object Prefs {
     val METER_LYRICS = Pref("meter_lyrics", 0) // 音乐软件把歌词放进歌名时显示歌词；关着换回歌名
     val METER_ICON = Pref("meter_icon", 12)    // 仪表媒体页的图标编号，METER_NAME 开着才有用
     val VOICE_KEY = Pref("voice_key", 0)       // 0 Siri 1 车机语音
-    val BLOCK_MODE = Pref("block_mode", 0)     // 方向盘 MODE 键：0 不拦截（切音源） 1 仅拦截 2 切换 CarPlay 整屏/分屏
+    val BLOCK_MODE = Pref("block_mode", 0)     // 方向盘 MODE 键：0 不拦截（切音源） 1 仅拦截 2 切换 CarPlay 导航全屏/分屏（需标定程序坞导航位）
     val DUCK = Pref("duck", 1)                 // 播报降音。以车机里的实际情况为准，见 [Car.readDuck]
     val NO_SPEECH = Pref("no_speech", 0)       // 禁用腾讯语音。这三项以系统里的实际情况为准，见 [Stock]
     val NO_FLOW = Pref("no_flow", 0)           // 禁用爱趣听
@@ -42,6 +42,7 @@ object Prefs {
     val DEBUG = Pref("debug", 0)               // 调试模式：记录全部日志，可导出，开放硬件自检
     val AUTO_UPDATE = Pref("auto_update", 1)   // 启动后定期在后台静默检查更新（只检查，不自动下载）
     val NIGHT = Pref("night", 0)               // 不是设置：上次车灯开没开。启动时先按它出界面，免得先白后黑
+    internal val MODE_NAV = Pref("mode_nav", 0) // 不是普通整数开关：MODE 程序坞导航位标定变化通知用
 
     /** 四档车速各自的提前距离（米）：40 以下、40–80、80–120、120 以上。 */
     val LEAD = arrayOf(Pref("lead0", 150), Pref("lead1", 300), Pref("lead2", 600), Pref("lead3", 1000))
@@ -105,6 +106,37 @@ object Prefs {
     /** 上一次完整连接走的是有线。 */
     val lastWired: Boolean
         get() = sp.getBoolean("last_wired", false)
+
+    private fun modeNavKey(dockBottom: Boolean, widthMm: Int): String =
+        "mode_nav_${if (dockBottom) 1 else 0}_$widthMm"
+
+    /** MODE 键在当前 CarPlay 布局（程序坞位置 + 物理宽）下标定的导航图标坐标；未标定时返回 null。 */
+    fun modeNavPoint(dockBottom: Boolean, widthMm: Int): Pair<Int, Int>? {
+        if (!::sp.isInitialized) return null
+        val raw = sp.getString(modeNavKey(dockBottom, widthMm), null) ?: return null
+        val comma = raw.indexOf(',')
+        if (comma <= 0 || comma >= raw.lastIndex) return null
+        val x = raw.substring(0, comma).toIntOrNull() ?: return null
+        val y = raw.substring(comma + 1).toIntOrNull() ?: return null
+        if (x !in 0 until Video.WIDTH || y !in 0 until Video.HEIGHT) return null
+        return x to y
+    }
+
+    /** 保存 MODE 键在指定 CarPlay 布局下标定的程序坞导航图标像素坐标。 */
+    fun setModeNavPoint(dockBottom: Boolean, widthMm: Int, x: Int, y: Int) {
+        if (!::sp.isInitialized) return
+        val cx = x.coerceIn(0, Video.WIDTH - 1)
+        val cy = y.coerceIn(0, Video.HEIGHT - 1)
+        sp.edit().putString(modeNavKey(dockBottom, widthMm), "$cx,$cy").apply()
+        for (l in listeners) l(MODE_NAV)
+    }
+
+    /** 清除指定 CarPlay 布局的 MODE 导航位标定。 */
+    fun clearModeNavPoint(dockBottom: Boolean, widthMm: Int) {
+        if (!::sp.isInitialized) return
+        sp.edit().remove(modeNavKey(dockBottom, widthMm)).apply()
+        for (l in listeners) l(MODE_NAV)
+    }
 
     /** 只在主线程调用。 */
     fun listen(l: (Pref) -> Unit) {
