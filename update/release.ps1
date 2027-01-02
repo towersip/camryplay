@@ -62,18 +62,20 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Write-Host "=== 构建 CamryPlay $version (code=$versionCode, channel=$Channel, repo=$Repo) ==="
 Push-Location $repoRoot
+$buildPath = $env:PATH
 try {
     $argsList = @()
     if (-not $SkipTests) {
-        $argsList += @(
-            ":app:testDebugUnitTest", "-x", "hostJni", "-x", "dhcpTest",
-            "--tests", "com.camry.play.CallKeyTest",
-            "--tests", "com.camry.play.PlayoutTest",
-            "--tests", "com.camry.play.BootTest",
-            "--tests", "com.camry.play.UpdateTest",
-            "--tests", "com.camry.play.Api25Test",
-            "--tests", "com.camry.play.ShareTest"
-        )
+        # HotspotTest 和 SimPageTest 需要 sh，Git for Windows 默认只把 cmd 放在 PATH 里。
+        if (-not (Get-Command sh.exe -ErrorAction SilentlyContinue)) {
+            $git = Get-Command git.exe -ErrorAction SilentlyContinue
+            if ($git) {
+                $gitBin = Join-Path (Split-Path -Parent (Split-Path -Parent $git.Source)) "usr\bin"
+                if (Test-Path -LiteralPath "$gitBin\sh.exe") { $env:PATH = "$buildPath;$gitBin" }
+            }
+        }
+        # Windows 不编译依赖 POSIX 的主机测试。所有 JVM 测试类均参加，原生用例另在 Android 补跑。
+        $argsList += @(":app:testDebugUnitTest", "-x", "hostJni", "-x", "dhcpTest")
     }
     $argsList += @(
         ":app:assembleRelease",
@@ -85,6 +87,7 @@ try {
     & $gradle @argsList
     if ($LASTEXITCODE -ne 0) { throw "Gradle 构建失败: $LASTEXITCODE" }
 } finally {
+    $env:PATH = $buildPath
     Pop-Location
 }
 

@@ -194,8 +194,7 @@ object UpdateClient {
     ) {
         if (cancelled.get()) throw DownloadCancelledException()
         destination.parentFile?.mkdirs()
-        val conn = openFollowingRedirects(url, "*/*", openConnection, identity = true, activeConn = activeConn)
-        activeConn?.set(conn)
+        val conn = openFollowingRedirects(url, "*/*", openConnection, identity = true, activeConn = activeConn, cancelled = cancelled)
         try {
             if (cancelled.get()) throw DownloadCancelledException()
             val code = conn.responseCode
@@ -240,22 +239,25 @@ object UpdateClient {
         openConnection: (URL) -> URLConnection,
         identity: Boolean = false,
         activeConn: AtomicReference<HttpURLConnection?>? = null,
+        cancelled: AtomicBoolean? = null,
     ): HttpURLConnection {
         val allowHttp = startUrl.startsWith("http://", ignoreCase = true)
         var current = URL(startUrl)
         for (hop in 0..MAX_REDIRECTS) {
+            if (cancelled?.get() == true) throw DownloadCancelledException()
             val conn = openConnection(current) as? HttpURLConnection
                 ?: throw IOException("无法建立 HTTP 连接")
             activeConn?.set(conn)
-            conn.instanceFollowRedirects = false
-            conn.requestMethod = "GET"
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
-            conn.useCaches = false
-            conn.setRequestProperty("Accept", accept)
-            if (identity) conn.setRequestProperty("Accept-Encoding", "identity")
-            conn.setRequestProperty("User-Agent", userAgent())
             val code = try {
+                if (cancelled?.get() == true) throw DownloadCancelledException()
+                conn.instanceFollowRedirects = false
+                conn.requestMethod = "GET"
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.useCaches = false
+                conn.setRequestProperty("Accept", accept)
+                if (identity) conn.setRequestProperty("Accept-Encoding", "identity")
+                conn.setRequestProperty("User-Agent", userAgent())
                 conn.responseCode
             } catch (t: Throwable) {
                 activeConn?.compareAndSet(conn, null)

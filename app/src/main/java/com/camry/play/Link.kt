@@ -19,8 +19,8 @@ object Link {
         Logs.core("连接 ${p.name}")
         val cable = cabled(p)
         if (cable && Wired.active && Session.state == Session.CONNECTING) return      // 正用线连着它
-        // 别的手机正用线连着：先停下它，不然新的这台只连上蓝牙
-        if (Wired.active && !cable) stop()
+        // 别的手机正用线或无线投屏中：先停下当前会话且不再把旧手机蓝牙连回来，免得和新手机抢蓝牙和 Wi-Fi
+        if (Wired.active && !cable || Cast.active || Session.state == Session.CONNECTED) stop(rejoin = false)
         if (cable && Wired.retry(context.applicationContext)) return
         Bluetooth.connect(p.address)
     }
@@ -32,23 +32,24 @@ object Link {
     fun retry(context: Context) {
         if (Wired.retry(context.applicationContext)) return
         Logs.core("重试连接")
+        if (Session.state != Session.CONNECTED && Cast.active) Cast.disconnect("切换手机")
         Bluetooth.connect("")
     }
 
     fun cancel() {
         Logs.core("取消连接")
-        stop()
+        stop(rejoin = true)
     }
 
     fun disconnect() {
         Logs.core("手动断开连接")
-        stop()
+        stop(rejoin = true)
     }
 
-    private fun stop() {
+    private fun stop(rejoin: Boolean) {
         Wired.stop()
         Bluetooth.release()
-        quiet("手动断开连接")
+        quiet(if (rejoin) "手动断开连接" else "切换手机")
     }
 
     /** 手机答应走有线了：无线停下。 */

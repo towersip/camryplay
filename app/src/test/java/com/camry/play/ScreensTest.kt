@@ -42,6 +42,15 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ScreensTest {
     private fun shot(name: String, vararg extras: Pair<String, Any>, tap: String? = null) {
+        Session.end()
+        Logs.clear()
+        Car.title = ""
+        Car.artist = ""
+        Car.album = ""
+        Car.playing = false
+        Car.elapsedMs = 0L
+        Car.durationMs = 0L
+        Car.speed = -1
         val i = Intent(Intent.ACTION_MAIN)
         for ((k, v) in extras) if (v is Int) i.putExtra(k, v) else i.putExtra(k, v as String)
         val controller = Robolectric.buildActivity(MainActivity::class.java, i).setup()
@@ -509,21 +518,43 @@ class ScreensTest {
 
     @Test
     fun drawEveryScreen() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        Prefs.init(app)
+        Prefs[Prefs.UI_SIZE] = 2
+        // 文档中的二维码和设备 ID 一律用测试数据。
+        app.getSharedPreferences("settings", 0).edit()
+            .putString("ssid", "Toyota-1234").putString("passphrase", "example-only-123").apply()
+        app.getSharedPreferences("camryplay_update_v1", 0).edit().putString("client_id", "DEMO000001").apply()
         for (night in 0..1) {
             val t = if (night == 0) "day" else "night"
             shot("connect-idle-$t", "demo" to "idle", "night" to night)
             shot("connect-run-$t", "demo" to "run", "night" to night)
             shot("connect-fail-$t", "demo" to "fail", "night" to night)
-            shot("connect-ok-$t", "demo" to "ok", "night" to night)
+            shot("connect-ok-$t", "demo" to "ok", "night" to night, "key" to 1, "page" to 0)
             shot("phones-$t", "demo" to "ok", "night" to night, "sheet" to "phones")
             for (d in listOf("idle", "run", "fail", "ok")) shot("usb-$d-$t", "demo" to "usb-$d", "night" to night)
             shot("usb-phones-$t", "demo" to "usb-ok", "night" to night, "sheet" to "phones")
             for (p in 1..5) shot("settings$p-$t", "demo" to "ok", "night" to night, "page" to p, "key" to 1)
+            shot("update-$t", "demo" to "ok", "night" to night, "page" to 5, "sheet" to "update")
+            Prefs[Prefs.DEBUG] = 1
             for (tab in 0..2) shot("debug$tab-$t", "demo" to "ok", "night" to night, "tab" to tab, "page" to 6, "key" to 1)
             shot("debug-reboot-$t", "demo" to "ok", "night" to night, "tab" to 0, "page" to 6, tap = "重启车机")
-            Prefs[Prefs.DEBUG] = 1
             shot("logs-$t", "demo" to "ok", "night" to night, "page" to 7, "logs" to "1")
-            shot("export-$t", "demo" to "ok", "night" to night, "page" to 7, "sheet" to "export")
+            val up = Hotspot::class.java.getDeclaredField("up").apply { isAccessible = true }
+            val chip = Hotspot.chip
+            val wasUp = Hotspot.up
+            try {
+                up.setBoolean(null, true)
+                Share.start(app, java.net.InetAddress.getLoopbackAddress(), 0)
+                Hotspot.chip = { "未接入" }
+                shot("export-wifi-$t", "demo" to "idle", "night" to night, "page" to 7, "sheet" to "export")
+                Hotspot.chip = { null }
+                shot("export-$t", "demo" to "ok", "night" to night, "page" to 7, "logs" to "1", "sheet" to "export")
+            } finally {
+                Share.stop()
+                up.setBoolean(null, wasUp)
+                Hotspot.chip = chip
+            }
             Prefs[Prefs.DEBUG] = 0
             shot("logs-off-$t", "demo" to "ok", "night" to night, "page" to 7)
             shot("quick-$t", "demo" to "ok", "night" to night, "sheet" to "quick")
@@ -601,6 +632,29 @@ class ScreensTest {
         Session.end()
     }
 
+    /** 切换手机或新连接刚启动时，上一场投屏的结束回调不能把新连接误标为失败。 */
+    @Test
+    fun switchPhoneAndEarlyStageReconnectAreNotFailedByStaleSessionEnd() {
+        Robolectric.buildActivity(MainActivity::class.java).setup()
+        val main = shadowOf(Looper.getMainLooper())
+        Session.begin("小苹果的iPhone", 0)
+        Cast.onSessionEnd("切换手机")
+        main.idle()
+        assertEquals("切换手机的旧会话结束不能打断新手机连接", Session.CONNECTING, Session.state)
+
+        // 即使旧会话因为网络异常在蓝牙阶段（stage < 2）晚一步触发 onSessionEnd，也不能把新手机标成失败
+        Cast.onSessionEnd("手机断开了连接")
+        main.idle()
+        assertEquals("蓝牙阶段（stage < 2）的新连接不受旧会话结束影响", Session.CONNECTING, Session.state)
+
+        // 进入投屏建流阶段（stage == 3）后，若投屏真的断开则正常报失败
+        Session.reach(2, 1000)
+        Cast.onSessionEnd("手机断开了连接")
+        main.idle()
+        assertEquals(Session.FAILED, Session.state)
+        Session.end()
+    }
+
     /** 有线时左下角和无线一样只写手机名，一般长度的放得下，不截断。 */
     @Test
     fun theWiredPhoneNameFitsInTheSideBar() {
@@ -636,15 +690,27 @@ class ScreensTest {
     fun wiredLearnsThePhoneNameAndRetryNeedsACable() {
         val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val main = shadowOf(Looper.getMainLooper())
-        Session.begin("iPhone", 0, true)
-        Cast.onPhone("我的手机")
-        main.idle()
-        assertEquals("我的手机", Session.phone)
-        Session.begin("iPhone", 0)
-        Cast.onPhone("我的手机")
-        main.idle()
-        assertEquals("iPhone", Session.phone)
-        Session.end()
+        // 实际握手先创建 iAP 会话，SETUP 才送来名字。换会话后旧消息必须失效。
+        val iap = Cast::class.java.getDeclaredField("iap").apply { isAccessible = true }
+        val previous = iap.get(null)
+        try {
+            Session.begin("iPhone", 0, true)
+            iap.set(null, android.os.Handler(Looper.getMainLooper()))
+            Cast.onPhone("上一台")
+            iap.set(null, android.os.Handler(Looper.getMainLooper()))
+            main.idle()
+            assertEquals("iPhone", Session.phone)
+            Cast.onPhone("我的手机")
+            main.idle()
+            assertEquals("我的手机", Session.phone)
+            Session.begin("iPhone", 0)
+            Cast.onPhone("我的手机")
+            main.idle()
+            assertEquals("iPhone", Session.phone)
+        } finally {
+            iap.set(null, previous)
+            Session.end()
+        }
         assertFalse(Wired.retry(a.applicationContext))
     }
 

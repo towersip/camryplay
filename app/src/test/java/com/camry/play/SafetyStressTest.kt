@@ -24,6 +24,7 @@ import com.camry.play.update.UpdateClient
 import com.camry.play.update.UpdateDownloadCache
 import com.camry.play.update.UpdateInstaller
 import com.camry.play.update.UpdateRelease
+import com.camry.play.update.UpdateStore
 import com.camry.play.update.UpdateStage
 import com.camry.play.update.UpdateUploadServer
 import com.camry.play.update.Updater
@@ -32,6 +33,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,7 +72,7 @@ class SafetyStressTest {
     }
 
     private fun setCarSpeed(speed: Int) {
-        Car::class.java.getDeclaredField("speed").apply { isAccessible = true }.setInt(null, speed)
+        Car.speed = speed
     }
 
     private fun touchEvent(
@@ -237,6 +239,8 @@ class SafetyStressTest {
         controller.pause().stop()
         main.idle()
         assertFalse("切到后台必须立即停掉手机传包端口", UpdateUploadServer.running)
+        val overlay = MainActivity::class.java.getDeclaredField("overlay").apply { isAccessible = true }
+        assertTrue("回前台不能继续显示已失效的传包二维码", overlay.get(a) == null)
         controller.destroy()
     }
 
@@ -280,6 +284,34 @@ class SafetyStressTest {
 
     /** 4) 行车中安全互锁：车速 > 0 时禁止重启安装、延后后台自动检查，界面按钮置灰提示。 */
     @Test
+    fun rebootInstallRechecksMotionAfterDisconnect() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val dir = UpdateDownloadCache.begin(ctx)
+        val apk = File(dir, "upload.apk").apply { writeBytes(byteArrayOf(1, 2)) }
+        Updater.acceptLocalApk(dir, VerifiedApk(apk, "1", 99, "a".repeat(64), null))
+        Session.begin("phone", 1000)
+        val dispatched = AtomicBoolean(false)
+        UpdateInstaller.rootRunner = { dispatched.set(true); null }
+        setCarSpeed(0)
+        val moving = Runnable { if (Session.state == Session.IDLE) setCarSpeed(10) }
+        Session.listen(moving)
+        try {
+            Updater.installRoot(ctx, rebootAfter = true)
+            val until = System.nanoTime() + 3_000_000_000L
+            while (Updater.stage == UpdateStage.INSTALLING && !dispatched.get() && System.nanoTime() < until) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            assertFalse("断连后车辆已移动，不能继续派发重启", dispatched.get())
+            assertEquals(UpdateStage.READY, Updater.stage)
+            assertTrue(apk.isFile)
+            assertFalse(File(ctx.filesDir, "update/pending.apk").exists())
+        } finally {
+            Session.unlisten(moving)
+        }
+    }
+
+    @Test
     fun movingVehicleBlocksRebootInstallAndDefersAutoCheck() {
         val main = shadowOf(Looper.getMainLooper())
         val controller = Robolectric.buildActivity(
@@ -309,7 +341,23 @@ class SafetyStressTest {
         val out = ArrayList<View>()
         a.window.decorView.findViewsWithText(out, "停车后可重启安装", View.FIND_VIEWS_WITH_TEXT)
         assertTrue("行车中更新弹窗必须显示停车后可重启安装", out.isNotEmpty())
+        fun shows(label: String): Boolean {
+            main.idle()
+            out.clear()
+            a.window.decorView.findViewsWithText(out, label, View.FIND_VIEWS_WITH_TEXT)
+            return out.isNotEmpty()
+        }
+        setCarSpeed(-1)
+        assertTrue(shows("等待车速信号"))
+        assertFalse(shows("一键安装并重启"))
+        setCarSpeed(0)
+        assertTrue(shows("一键安装并重启"))
+        assertFalse(shows("行车中禁止重启"))
+        assertFalse(shows("无法确认车速"))
+        setCarSpeed(60)
+        assertTrue(shows("停车后可重启安装"))
         a.closeOverlay()
+        assertNull(Car.onMotionChanged)
 
         // 行车中后台自动检查必须延后，不发 HTTPS 请求
         Updater.resetForTest()
@@ -321,6 +369,24 @@ class SafetyStressTest {
         assertFalse("行车中不得发起后台自动检查网络请求", netCalled)
 
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun unknownSpeedBlocksRebootBeforeDisconnect() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val dir = UpdateDownloadCache.begin(ctx)
+        val apk = File(dir, "upload.apk").apply { writeBytes(byteArrayOf(1, 2)) }
+        Updater.acceptLocalApk(dir, VerifiedApk(apk, "1", 99, "a".repeat(64), null))
+        Session.begin("phone", 1000)
+        setCarSpeed(-1)
+        val dispatched = AtomicBoolean(false)
+        UpdateInstaller.rootRunner = { dispatched.set(true); null }
+        Updater.installRoot(ctx, rebootAfter = true)
+        assertEquals(Session.CONNECTING, Session.state)
+        assertEquals(UpdateStage.READY, Updater.stage)
+        assertTrue(Updater.message.contains("无法确认车速"))
+        assertTrue(apk.isFile)
+        assertFalse(dispatched.get())
     }
 
     /** 5) P0-3 回归：切换通道后，旧下载线程绝不可把状态覆盖为 VERIFYING 或 READY，且缓存隔离不误删已就绪 APK。 */
@@ -384,6 +450,8 @@ class SafetyStressTest {
         val relField = Updater::class.java.getDeclaredField("release").apply { isAccessible = true }
         val gate = CountDownLatch(1)
         val started = CountDownLatch(1)
+        val original = UpdateStore.channel(ctx)
+        val other = if (original == UpdateChannel.BETA) UpdateChannel.STABLE else UpdateChannel.BETA
         val srv2 = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
         val t2 = Thread {
             try {
@@ -405,7 +473,7 @@ class SafetyStressTest {
             )
             Updater.download(ctx)
             assertTrue(started.await(3, TimeUnit.SECONDS))
-            Updater.switchChannel(ctx, UpdateChannel.BETA)
+            Updater.switchChannel(ctx, other)
             assertEquals(UpdateStage.IDLE, Updater.stage)
             gate.countDown()
             Thread.sleep(150)
@@ -414,7 +482,7 @@ class SafetyStressTest {
         } finally {
             srv2.close()
             t2.interrupt()
-            Updater.switchChannel(ctx, UpdateChannel.STABLE)
+            Updater.switchChannel(ctx, original)
         }
     }
 

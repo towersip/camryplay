@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import com.camry.play.BuildConfig
+import com.camry.play.Car
 import com.camry.play.Logs
 import com.camry.play.Root
 import java.io.File
@@ -52,6 +53,16 @@ object UpdateInstaller {
 
     /** 测试里可替换。 */
     internal var rootRunner: (String) -> String? = Root::run
+
+    internal const val SPEED_UNKNOWN = "暂时无法确认车速，收到停车信号后才能重启安装"
+    internal const val MOVING = "行车中禁止重启车机，请安全停车后再安装"
+
+    /** 只有明确读到停车信号才能派发自动重启。 */
+    internal fun rebootBlockReason(speed: Int = Car.speed): String? = when {
+        speed < 0 -> SPEED_UNKNOWN
+        speed > 0 -> MOVING
+        else -> null
+    }
 
     /**
      * 校验已下载或上传的 APK：
@@ -159,11 +170,16 @@ object UpdateInstaller {
      * 返回 null 表示安装任务已派发（成功后系统会重启进程或重启车机），否则返回失败原因。
      */
     fun installWithRoot(context: Context, apkFile: File, rebootAfter: Boolean): String? {
+        val pending = File(context.applicationContext.filesDir, "update/pending.apk")
         return try {
             val dir = File(context.applicationContext.filesDir, "update").apply { mkdirs() }
             File(dir, "install.log").delete()
-            val pending = File(dir, "pending.apk")
             apkFile.copyTo(pending, overwrite = true)
+            // 断连和拷贝期间车速可能改变。派发前最后一次核对，保留原始已校验包供停车后重试。
+            if (rebootAfter) rebootBlockReason()?.let { reason ->
+                pending.delete()
+                return reason
+            }
             val cmd = if (rebootAfter) CMD_INSTALL_REBOOT else CMD_INSTALL_RELAUNCH
             val err = rootRunner(cmd)
             if (err != null) {
@@ -174,6 +190,7 @@ object UpdateInstaller {
             Logs.core(if (rebootAfter) "已启动静默安装，完成后将自动重启车机" else "已启动静默安装，完成后将自动重新打开应用")
             null
         } catch (e: Exception) {
+            runCatching { pending.delete() }
             Logs.warn("准备静默安装包失败：${e.message}")
             "准备安装包失败：${e.message}"
         }

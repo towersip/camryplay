@@ -27,7 +27,8 @@ class WiredOpeningTest {
 
     private fun identity() = Cast::class.java.getDeclaredField("identity").apply { isAccessible = true }
     private fun f(name: String) = Wired::class.java.getDeclaredField(name).apply { isAccessible = true }
-    private fun begin() = Wired::class.java.getDeclaredMethod("begin", LocalSocket::class.java).apply { isAccessible = true }.invoke(Wired, LocalSocket())
+    private val peer = LocalSocket()
+    private fun begin() = Wired::class.java.getDeclaredMethod("begin", LocalSocket::class.java).apply { isAccessible = true }.invoke(Wired, peer)
     private fun end() = Wired::class.java.getDeclaredMethod("end").apply { isAccessible = true }.invoke(Wired)
 
     /** 投屏的身份加载好了。 */
@@ -43,12 +44,15 @@ class WiredOpeningTest {
         Hotspot.start(RuntimeEnvironment.getApplication())
         identity().set(null, null)
         f("worker").set(null, Handler(thread.looper))
+        f("stopped").setBoolean(null, false)
+        f("peer").set(null, peer)
     }
 
     @After
     fun stop() {
         end()
         f("worker").set(null, null)
+        f("peer").set(null, null)
         identity().set(null, was)
         thread.quit()
         shadowOf(Looper.getMainLooper()).idle()
@@ -64,6 +68,18 @@ class WiredOpeningTest {
         Wired.proceed()
         shadowOf(thread.looper).idle()
         assertSame("只补一次", s, f("session").get(null))
+    }
+
+    @Test
+    fun cancelledOrReplacedPeerCannotRestartTheSession() {
+        f("stopped").setBoolean(null, true)
+        begin()
+        assertNull(f("owed").get(null))
+        f("stopped").setBoolean(null, false)
+        f("peer").set(null, LocalSocket())
+        begin()
+        loaded()
+        assertNull(f("session").get(null))
     }
 
     @Test

@@ -69,8 +69,8 @@ object Video {
     @Volatile
     private var sets: ByteArray? = null
 
-    /** 已经喂过解码参数、并且从关键帧开始接上了的那个解码器。只在画面流的线程上用。 */
-    private var fed: MediaCodec? = null
+    /** 已经喂过解码参数、并且从关键帧开始接上了的那个解码器。新会话不能沿用旧进度。 */
+    @Volatile private var fed: MediaCodec? = null
     private var stallSince = 0L
     private var reviveAt = 0L
     @Volatile
@@ -92,10 +92,27 @@ object Video {
 
     /** 一次会话开始。 */
     fun begin() {
-        first = false
-        sets = null
-        rxPrioThread = null
+        synchronized(lock) {
+            sets = null
+            fed = null
+            stallSince = 0L
+            rxPrioThread = null
+            first = false
+        }
         wake()
+    }
+
+    /** 收帧与解码输出在不同线程，换窗口时只允许其中一方通知一次。 */
+    private fun notifyFirst(c: MediaCodec?) {
+        if (first) return
+        val notify = synchronized(lock) {
+            if (first || c !== codec || (c != null && sets == null)) false
+            else {
+                first = true
+                true
+            }
+        }
+        if (notify) host?.onFirstFrame(c != null)
     }
 
     /** 立即唤醒正在错峰等待创建的解码器线程（首页首帧画完或开始连接时调用）。 */
@@ -232,10 +249,7 @@ object Video {
                 frames++
                 if (frames == 1) Startup.firstFrame()
                 if (back && frames == 1) host?.log("切回后 ${SystemClock.uptimeMillis() - began} 毫秒出画面，补要了 $asks 次关键帧")
-                if (!first) {
-                    first = true
-                    host?.onFirstFrame(true)
-                }
+                notifyFirst(c)
             }
         } catch (e: RuntimeException) {
             // 解码器被释放了（正常）、媒体服务重启或它自己出了错
@@ -276,10 +290,7 @@ object Video {
         }
         val c = codec
         if (c == null) {
-            if (!first) {
-                first = true
-                host?.onFirstFrame(false)
-            }
+            notifyFirst(null)
             maybeRevive()
             return
         }

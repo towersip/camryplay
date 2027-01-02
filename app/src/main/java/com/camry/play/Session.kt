@@ -14,7 +14,7 @@ object Session {
 
     @Volatile var state = IDLE   // 方向盘按键回调也要判断首帧是否已到
         private set
-    var phone = ""
+    @Volatile var phone = ""
         private set
 
     /** 这一次（没连着时是上一次）走的是有线。 */

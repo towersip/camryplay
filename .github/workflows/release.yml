@@ -108,20 +108,7 @@ jobs:
       - name: 跑单元测试与编译 Release
         run: |
           set -euo pipefail
-          gradle :app:testDebugUnitTest -x hostJni -x dhcpTest \
-            --tests "com.camry.play.CallKeyTest" \
-            --tests "com.camry.play.PlayoutTest" \
-            --tests "com.camry.play.AudioClockTest" \
-            --tests "com.camry.play.BootTest" \
-            --tests "com.camry.play.UpdateTest" \
-            --tests "com.camry.play.Api25Test" \
-            --tests "com.camry.play.ShareTest" \
-            --tests "com.camry.play.SafetyStressTest" \
-            --tests "com.camry.play.Iap2Test" \
-            --tests "com.camry.play.CarPlayIconTest" \
-            --tests "com.camry.play.AudioPacketsTest" \
-            --tests "com.camry.play.PcmJoinTest" \
-            :app:assembleRelease \
+          gradle :app:testDebugUnitTest :app:assembleRelease \
             -PdebugPage=false \
             -PupdateChannel="${{ steps.meta.outputs.channel }}" \
             -PupdateGithubRepo="${{ github.repository }}" \

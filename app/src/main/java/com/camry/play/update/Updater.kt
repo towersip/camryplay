@@ -47,7 +47,7 @@ object Updater {
     private val listeners = CopyOnWriteArrayList<Runnable>()
     private val generation = AtomicInteger(0)
     @Volatile private var cancelFlag = AtomicBoolean(false)
-    private val activeConn = AtomicReference<HttpURLConnection?>(null)
+    @Volatile private var activeConn = AtomicReference<HttpURLConnection?>(null)
     private var downloadDir: File? = null
     private val started = AtomicBoolean(false)
 
@@ -261,6 +261,9 @@ object Updater {
         val gen = generation.incrementAndGet()
         val cancel = AtomicBoolean(false)
         cancelFlag = cancel
+        // 旧任务可能还在等待重定向响应，不能让它覆盖新下载的取消句柄。
+        val connection = AtomicReference<HttpURLConnection?>(null)
+        activeConn = connection
         discardFile()
         stage = UpdateStage.DOWNLOADING
         progress = 0
@@ -295,7 +298,7 @@ object Updater {
                         apkFile,
                         cancel,
                         opener,
-                        activeConn,
+                        connection,
                     ) { written, total ->
                         val pct = if (total != null && total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else -1
                         val now = System.currentTimeMillis()
@@ -321,8 +324,13 @@ object Updater {
                 }
             }
             main.post {
-                if (gen != generation.get()) {
+                if (gen != generation.get() || cancel.get()) {
                     outcome.getOrNull()?.let { releaseFile(it.first) }
+                    if (gen == generation.get()) {
+                        stage = if (available != null) UpdateStage.AVAILABLE else UpdateStage.IDLE
+                        message = "已取消下载"
+                        notifyChanged()
+                    }
                     return@post
                 }
                 outcome.fold(
@@ -355,6 +363,7 @@ object Updater {
     }
 
     fun cancelDownload() {
+        if (stage != UpdateStage.DOWNLOADING && stage != UpdateStage.VERIFYING) return
         cancelFlag.set(true)
         abortActiveConn()
         if (stage == UpdateStage.DOWNLOADING) {
@@ -367,6 +376,8 @@ object Updater {
     fun acceptLocalApk(dir: File, apk: VerifiedApk) {
         val apply = {
             if (stage != UpdateStage.INSTALLING) {
+                cancelFlag.set(true)
+                abortActiveConn()
                 generation.incrementAndGet()
                 discardFile()
                 UpdateDownloadCache.retain(dir)
@@ -422,6 +433,7 @@ object Updater {
     }
 
     fun installSystem(context: Context) {
+        if (stage != UpdateStage.READY) return
         val v = verified ?: return
         val err = UpdateInstaller.launchSystemInstaller(context, v.file)
         if (err != null) {
@@ -431,10 +443,10 @@ object Updater {
     }
 
     fun installRoot(context: Context, rebootAfter: Boolean) {
-        if (stage == UpdateStage.INSTALLING) return
+        if (stage != UpdateStage.READY) return
         val v = verified ?: return
-        if (rebootAfter && Car.speed > 0) {
-            message = "行车中禁止重启车机，请安全停车后再安装"
+        if (rebootAfter) UpdateInstaller.rebootBlockReason()?.let { reason ->
+            message = reason
             notifyChanged()
             return
         }

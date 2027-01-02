@@ -35,6 +35,9 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     /** 出画面以后等多久再做 [darken]。实测 1.6 秒时高德的小窗已经画好。 */
     private const val DARKEN_MS = 2000L
 
+    /** 出画面以后等多久再后台预热指南针 GPS：完全避开开机与首帧连接窗口，不影响连接速度。 */
+    private const val WARM_COMPASS_MS = 3000L
+
     /** 两下上一首隔多久以内算双击。实车日志里有意快按，多数隔 0.2–0.3 秒。 */
     private const val DOUBLE_MS = 400L
 
@@ -82,14 +85,37 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     /** 正在投屏，或者正要出画面。 */
     val live get() = iap != null
-    private var tunnel: Iap2Session? = null
-    private val tick = Runnable {
-        tunnel?.tick(SystemClock.uptimeMillis())
-        arm()
-    }
 
-    // 导航转向什么时候上 HUD。只在 iAP2 的线程上用
-    private var guide: Guide? = null
+    /** 手机已经连上投屏端口（正在握手或已经投屏）。 */
+    val active get() = live || air?.active == true
+    // 旧线程的 quitSafely 仍会执行已排队的任务，隧道和定时器不能跨会话共用。
+    @Volatile private var channel: Channel? = null
+
+    private class Channel(val handler: Handler) : Runnable {
+        private val out = object : HudFeed.Out {
+            override fun turn(maneuver: Int, distance: Int, road: String) {
+                if (channel === this@Channel) Car.turn(maneuver, distance, road)
+            }
+
+            override fun clear(why: String) {
+                if (channel === this@Channel) Car.clear(why)
+            }
+        }
+        val guide = Guide(handler, out) { channel === this }
+        var tunnel: Iap2Session? = null
+
+        override fun run() {
+            if (channel !== this) return
+            tunnel?.tick(SystemClock.uptimeMillis())
+            arm()
+        }
+
+        fun arm() {
+            handler.removeCallbacks(this)
+            val at = tunnel?.nextDeadline() ?: return
+            if (at != Long.MAX_VALUE) handler.postAtTime(this, at)
+        }
+    }
 
     // 界面要的昼夜，只在主线程用。界面比投屏服务先好，那时 [air] 还没有，先记着
     private var night = false
@@ -103,6 +129,11 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             night(false)
             night(true)
         }
+    }
+
+    /** 投屏出首帧后延迟预热 GPS，不开陀螺仪、不向仪表发方向，确保进入导航时立刻有真实车头方向。 */
+    private val warmCompass = Runnable {
+        if (live && Prefs.on(Prefs.COMPASS)) Car.warmCompass(true)
     }
 
     // 上一次发给仪表的曲目，只在主线程用
@@ -119,7 +150,18 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         pairs = app.getSharedPreferences("pairs", Context.MODE_PRIVATE)
         Video.host = this
         Audio.init(app)
-        Prefs.listen { if (it === Prefs.UI_SIZE || it === Prefs.FPS || it === Prefs.DOCK) air?.config = info() }
+        Prefs.listen {
+            if (it === Prefs.UI_SIZE || it === Prefs.FPS || it === Prefs.DOCK) air?.config = info()
+            if (it === Prefs.COMPASS) {
+                main.removeCallbacks(warmCompass)
+                if (Prefs.on(Prefs.COMPASS)) {
+                    if (live && Session.state == Session.CONNECTED) Car.warmCompass(true)
+                } else {
+                    Car.warmCompass(false)
+                    Car.compass(false)
+                }
+            }
+        }
         Thread({ prepare() }, "cast-start").start()
     }
 
@@ -155,16 +197,12 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         serve(a)
         identity = id
         Startup.mark("投屏端口就绪")
-        // 已配对手机连接只走 X25519 /pair-verify，不碰 3072 位 SRP；仅在无配对记录时立刻后台低优先级预热，
-        // 已有配对记录时延后 25 秒再低优先级预热，避免开机/重连黄金窗口双核被 BigInteger.modPow 打满
-        val hasPairs = try { pairs.all.isNotEmpty() } catch (_: Exception) { false }
-        val startSrp = {
-            Thread({ a.prepare() }, "cast-srp").apply {
-                isDaemon = true
-                priority = Thread.MIN_PRIORITY
-            }.start()
-        }
-        if (hasPairs) main.postDelayed({ if (air === a) startSrp() }, 25_000L) else startSrp()
+        // 无线 CarPlay 手机每次连接都会走 3072 位 SRP /pair-setup：端口就绪后立即低优先级后台预热，
+        // 趁热点和蓝牙握手空窗算完，避免手机入网后同步阻塞近 1 秒甚至触发 noShow 误催。
+        Thread({ a.prepare() }, "cast-srp").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
         Bluetooth.proceed()
         Wired.proceed()
         Logs.core("投屏已就绪，端口 $PORT，设备号 ${id.deviceId}，车型 ${Car.model}")
@@ -300,7 +338,9 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     /** 切回投屏画面；若本应用在后台则一并拉到前台。 */
     private fun showCarPlayScreen() {
+        val owner = iap ?: return
         main.post {
+            if (iap !== owner) return@post
             onShow?.run()
             if (::app.isInitialized && !Video.front && Session.state == Session.CONNECTED) {
                 runCatching {
@@ -402,7 +442,8 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     /** 有线时蓝牙那头没有手机的名字，从这里知道。 */
     override fun onPhone(name: String) {
-        main.post { if (Session.wired && name.isNotEmpty()) Session.found(name, SystemClock.uptimeMillis()) }
+        val owner = iap ?: return
+        main.post { if (iap === owner && Session.wired && name.isNotEmpty()) Session.found(name, SystemClock.uptimeMillis()) }
     }
 
     override fun onSession(phone: String) {
@@ -411,11 +452,20 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         Video.begin()
         val t = HandlerThread("iap2")
         t.start()
+        val h = Handler(t.looper)
         synchronized(this) {
             iapThread = t
-            iap = Handler(t.looper).also { guide = Guide(it) }
+            channel = Channel(h)
+            iap = h
         }
         main.post {
+            if (iap !== h) return@post
+            // 快速重连（手机重新连接）会跳过旧会话 onSessionEnd 的主线程清理，这里兜底清掉旧延迟任务
+            main.removeCallbacks(previous)
+            waiting = false
+            main.removeCallbacks(darken)
+            main.removeCallbacks(warmCompass)
+            Car.warmCompass(false)
             val now = SystemClock.uptimeMillis()
             // 正常是蓝牙那一头先开始计时；没有的话从这里算起
             if (Session.state != Session.CONNECTING) Session.begin("iPhone", now, Wired.running)
@@ -443,7 +493,10 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     override fun onCommand(type: String, params: Map<*, *>?) {
         when (type) {
-            "requestUI" -> main.post { onLeave?.run() }
+            "requestUI" -> {
+                val owner = iap ?: return
+                main.post { if (iap === owner) onLeave?.run() }
+            }
             "disableBluetooth" -> {
                 Logs.core("手机要求放开蓝牙，改用投屏隧道")
                 Bluetooth.release()
@@ -473,28 +526,37 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     override fun onSessionEnd(reason: String) {
         modeExpanded = false
         val t: HandlerThread?
-        val h: Handler?
-        val g: Guide?
+        val old: Channel?
         synchronized(this) {
             t = iapThread
-            h = iap
-            g = guide
-            guide = null
+            old = channel
+            channel = null
             iapThread = null
             iap = null
-        }
-        h?.post {
-            tunnel?.close()
-            tunnel = null
             call = Iap2Session.NO_CALL
-            g?.stop()
         }
+        old?.handler?.post {
+            old.tunnel?.close()
+            old.guide.stop(clearCar = false)
+        }
+        // 在新会话启动与 Wired.replay() 之前同步排入车辆侧清理，避免旧线程晚一步清掉新会话的 HUD 与指南针
+        if (old != null) Car.stopNavigation("投屏断了")
         t?.quitSafely()
         Audio.end()
-        Bluetooth.rejoin()
+        when (reason) {
+            "手机重新连接" -> Bluetooth.sessionReplaced()
+            "切换手机", "换成有线" -> Bluetooth.rejoin(reconnect = false)
+            else -> Bluetooth.rejoin(reconnect = true)
+        }
         main.post {
             Logs.core("投屏结束：$reason")
+            // 已经换成了新会话（例如手机重新连接）：不要把新会话的仪表、曲目和连接状态抹掉
+            if (live) return@post
+            main.removeCallbacks(previous)
+            waiting = false
             main.removeCallbacks(darken)
+            main.removeCallbacks(warmCompass)
+            Car.warmCompass(false)
             // 仪表上我们写过的曲目清掉；没写过就不碰，免得抹掉车机自己的
             val wrote = sentTitle.isNotEmpty() && Prefs.on(Prefs.METER_TRACK)
             sentTitle = ""
@@ -509,9 +571,12 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
             Car.onTrack?.run()
             // 先把名字和图标改回去再清，仪表才会用原来的重画。这中间又连上、已经有新曲目的话就不清了
             Meter.cast(false) { if (sentTitle.isNotEmpty()) trackAgain() else if (wrote) Car.sendTrack("", "", "", null) }
-            if (Session.state == Session.CONNECTING) {
-                // 刚换成有线，断的是让开的那次无线
-                if (Session.wired && Session.stage < 3) return@post
+            // 用户主动断开或切换手机时，Link 已同步收拾好连接状态，不能把随后新发起的 CONNECTING 误判成失败
+            if (reason == "手动断开连接" || reason == "切换手机") {
+                if (Session.state == Session.CONNECTED) Session.end()
+            } else if (Session.state == Session.CONNECTING) {
+                // 刚换成有线，断的是让开的那次无线；或者已经切回蓝牙阶段重连新手机（stage < 2）
+                if (Session.wired && Session.stage < 3 || Session.stage < 2) return@post
                 Session.fail("投屏连接断了", reason, SystemClock.uptimeMillis())
             } else {
                 Session.end()
@@ -523,28 +588,25 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
 
     override fun onTunnelOpen() {
         val id = identity ?: return
-        iap?.post {
+        val owner = channel ?: return
+        owner.handler.post {
+            if (channel !== owner) return@post
+            owner.tunnel?.close()
             val s = Iap2Session(iapConfig(id, true), Chip.mfi, this)
-            tunnel = s
+            owner.tunnel = s
             s.start(SystemClock.uptimeMillis())
-            arm()
+            owner.arm()
         }
     }
 
     override fun onTunnel(buf: ByteArray, off: Int, len: Int) {
+        val owner = channel ?: return
         val copy = buf.copyOfRange(off, off + len)
-        iap?.post {
-            tunnel?.onBytes(copy, 0, copy.size, SystemClock.uptimeMillis())
-            arm()
+        owner.handler.post {
+            if (channel !== owner) return@post
+            owner.tunnel?.onBytes(copy, 0, copy.size, SystemClock.uptimeMillis())
+            owner.arm()
         }
-    }
-
-    /** 按 iAP2 链路说的下一个时间点安排定时器。只在 iAP2 的线程上调。 */
-    private fun arm() {
-        val h = iap ?: return
-        h.removeCallbacks(tick)
-        val at = tunnel?.nextDeadline() ?: return
-        if (at != Long.MAX_VALUE) h.postAtTime(tick, at)
     }
 
     override fun write(buf: ByteArray, len: Int) {
@@ -560,6 +622,7 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     }
 
     override fun onTrack(s: Iap2Session) {
+        val owner = iap ?: return
         val title = plain(s.title)
         val artist = plain(s.artist)
         val album = plain(s.album)
@@ -567,6 +630,7 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         val elapsed = s.elapsedMs
         val playing = s.playback == 1
         main.post {
+            if (iap !== owner) return@post
             // 歌词一句句换的时候这两项不变，不会刷屏
             if (artist != Car.artist || album != Car.album) Logs.v { "手机报曲目：$title / $artist / $album，$duration 毫秒" }
             Car.title = title
@@ -634,7 +698,10 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
         val maneuver = s.maneuver
         val distance = s.distance
         val road = s.road
-        iap?.post { guide?.update(on, step, maneuver, distance, road) }
+        val owner = channel ?: return
+        owner.handler.post {
+            if (channel === owner) owner.guide.update(on, step, maneuver, distance, road)
+        }
     }
 
     override fun onClosed(reason: String) {
@@ -649,15 +716,19 @@ object Cast : AirPlay.Host, Iap2Session.Io, PairStore, Video.Host {
     }
 
     override fun onFirstFrame(shown: Boolean) {
+        val owner = iap ?: return
         // 等出了画面才断开蓝牙电话：断开那一下蓝牙很忙，早做的话画面要晚半秒（实测）
         Bluetooth.part()
         main.post {
+            if (iap !== owner) return@post
             val now = SystemClock.uptimeMillis()
             if (Session.state == Session.CONNECTING) {
                 Session.reach(Session.STAGES - 1, now)
                 Logs.ok("连接完成，从发现手机到出画面 ${(now - Session.startedAt) / 10 / 100f} 秒")
                 main.postDelayed(darken, DARKEN_MS)
             }
+            main.removeCallbacks(warmCompass)
+            if (Prefs.on(Prefs.COMPASS)) main.postDelayed(warmCompass, WARM_COMPASS_MS)
             if (shown) onShow?.run()
             else if (Boot.booting() && Prefs.on(Prefs.AUTO_START)) showCarPlayScreen()
         }

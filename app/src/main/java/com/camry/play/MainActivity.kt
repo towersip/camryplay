@@ -228,7 +228,7 @@ class MainActivity : Activity() {
         if (isFinishing || isDestroyed) return
         if (page == MEDIA_PAGE) show(page)
         // 仅快捷面板展示播报降音开关：切勿误重建传包上传弹窗（会中断 8990 服务）或更新源输入弹窗
-        if (overlayMaker === ::quickSheet) openOverlay(::quickSheet)
+        if (overlayMaker == ::quickSheet) openOverlay(::quickSheet)
     }
 
     override fun onPause() {
@@ -241,9 +241,9 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         // 切离前台（例如按 Home、倒车影像、原厂收音机）时立即停掉手机传包端口，防止后台长期监听 8990
-        if (UpdateUploadServer.running) {
+        if (overlayMaker == ::uploadSheet) {
             UpdateUploadServer.stop()
-            if (overlayMaker === ::uploadSheet) closeOverlay()
+            closeOverlay()
         }
         super.onStop()
     }
@@ -375,7 +375,7 @@ class MainActivity : Activity() {
         gw.setOnClickListener {
             if (page != 0) show(0)
             else if (Session.state == Session.CONNECTED) showProjection()
-            else Link.retry(this)
+            else if (Session.state != Session.CONNECTING) Link.retry(this)
         }
         gridWrap = gw
         side.add(gw, 62, 62, mt = 14, gravity = Gravity.CENTER_HORIZONTAL)

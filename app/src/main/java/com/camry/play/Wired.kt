@@ -372,11 +372,17 @@ internal object Wired {
     }
 
     private fun run(sock: File, mode: String, h: Handler) {
+        if (stopped) return
         sock.parentFile?.mkdirs()
         sock.delete()
         val holder = LocalSocket()
-        holder.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
-        val server = LocalServerSocket(holder.fileDescriptor)
+        val server = try {
+            holder.bind(LocalSocketAddress(sock.path, LocalSocketAddress.Namespace.FILESYSTEM))
+            LocalServerSocket(holder.fileDescriptor)
+        } catch (e: Exception) {
+            runCatching { holder.close() }
+            throw e
+        }
         activeHolder = holder
         activeServer = server
         val acceptWatchdog = Runnable {
@@ -388,6 +394,7 @@ internal object Wired {
             }
         }
         try {
+            if (stopped) return
             // 助手自己崩了，后面那条 restore 兜底；auto 自己有父进程兜底
             val then = if (mode == "auto") "" else "; $BIN restore $RUN"
             val problem = Root.run("( $BIN $mode $RUN$then ) > /dev/null 2>&1 &")
@@ -396,6 +403,7 @@ internal object Wired {
             server.accept().use { c ->
                 peer = c
                 h.removeCallbacks(acceptWatchdog)
+                if (stopped) runCatching { c.shutdownOutput() }
                 val input = DataInputStream(c.inputStream.buffered(4096))
                 var since = 0L
                 while (true) {
@@ -403,6 +411,7 @@ internal object Wired {
                     val size = input.readUnsignedByte() or (input.readUnsignedByte() shl 8)
                     val b = ByteArray(size)
                     input.readFully(b)
+                    if (stopped && type.toChar() != 'H' && type.toChar() != 'L') continue
                     when (type.toChar()) {
                         'L' -> show(String(b))
                         'P' -> if (b.isNotEmpty()) {
@@ -411,9 +420,10 @@ internal object Wired {
                             // 开始切换了
                             if (n == 1) {
                                 since = SystemClock.uptimeMillis()
-                                main.post { if (Session.state != Session.CONNECTING) switching(since) }
+                                main.post { if (!stopped && Session.state != Session.CONNECTING) switching(since) }
                             }
                             if (n == 2) main.post {
+                                if (stopped) return@post
                                 // 用户点了连接、在等收尾的，已经从点的时候计着了，接着计
                                 val from = if (Session.wired && Session.state == Session.CONNECTING) Session.startedAt else since
                                 Link.yieldToWired()
@@ -421,7 +431,7 @@ internal object Wired {
                             }
                         }
                         // 线拔了网络上没有动静。口子还原还要几秒，不等它
-                        'G' -> main.post { Cast.disconnect("有线断开了") }
+                        'G' -> main.post { if (!stopped && Session.wired) Cast.disconnect("有线断开了") }
                         'H' -> if (b.isNotEmpty()) main.post {
                             there = b[0].toInt() != 0
                             left(there)
@@ -469,6 +479,7 @@ internal object Wired {
     }
 
     private fun begin(c: LocalSocket) {
+        if (stopped || peer !== c) return
         end()
         val cfg = Cast.iapWired(NCM_INTERFACE, address)
         if (cfg == null) {

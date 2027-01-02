@@ -239,11 +239,17 @@ object Hotspot {
             if (up || started || Wired.connecting) return
             asked = true
             started = true
+            starting = true
             Bluetooth.proceed()
-            val car = RealCar()
-            val why = prepare(File(app.filesDir, "run"), conf(), car)
-            val there = why == null && car.root(EARLY) == null
-            Logs.core("热点先准备着：${car.steps}${why ?: "好了"}")
+            val there = try {
+                val car = RealCar()
+                val why = prepare(File(app.filesDir, "run"), conf(), car)
+                val ok = why == null && car.root(EARLY) == null
+                Logs.core("热点先准备着：${car.steps}${why ?: "好了"}")
+                ok
+            } finally {
+                starting = false
+            }
             // 等网卡的几秒内也可能插上线。保留准备结果，有线结束后复用。
             if (there && !Wired.connecting) bring(app, early = true)
         }
@@ -304,6 +310,7 @@ object Hotspot {
         tellWhy = Runnable { record(WHY_OFF, File(app.filesDir, "run/wifi.txt"), "车机 Wi-Fi") }
         again = Runnable {
             asked = false
+            if (!up) started = false
             follow.run()
         }
         this.handler = handler
@@ -343,16 +350,21 @@ object Hotspot {
         handler?.post(freed)
     }
 
+    /** 热点正在执行 prewarm / bring 流程中。 */
+    @Volatile
+    private var starting = false
+
     /** 手机一直进不来，要整个重起一遍。 */
     @Volatile
     private var stale = false
 
     /**
-     * 用户点了重试：起不来的再起一次，系统 Wi-Fi 关着就再开一次；[rebuild] 是起来了也重起一遍。
+     * 用户点了重试：热点还没起来（且没正在起）就再起一次，系统 Wi-Fi 关着就再开一次；[rebuild] 是起来了也重起一遍。
      * 结果照样通知蓝牙那边（[Bluetooth.proceed]）。哪条线程都能调。
      */
     fun retry(rebuild: Boolean) {
-        if (problem.isEmpty() && !rebuild) return
+        if (up && !rebuild) return
+        if (!rebuild && problem.isEmpty() && starting) return
         problem = ""
         if (rebuild) {
             stale = true
@@ -481,37 +493,42 @@ object Hotspot {
     }
 
     private fun bring(app: Context, early: Boolean = false) {
-        val t = SystemClock.uptimeMillis()
-        val band5 = Prefs[Prefs.BAND] == 0
-        problem = ""
-        // 系统 Wi-Fi 已开时也立刻放行蓝牙，让蓝牙串口握手/鉴权与热点启动完全并行
-        if (!started) {
-            started = true
-            Bluetooth.proceed()
-        }
-        val car = RealCar()
-        val why = bring(File(app.filesDir, "run"), conf(), band5, car)
-        Logs.core("热点各步用时：${car.steps}防火墙和登记 ${laid(app)}")
-        if (why == null) {
-            up = true
-            quiet = true        // [IFACE_UP] 停的
-            rethink()
-            val where = "信道 ${channel(band5)}${if (!band5) "" else if (wide) "，40 MHz" else "，没换成 40 MHz，只有 20 MHz"}"
-            state = "+${ssid()}，$where"
-            dhcpState = "+已就绪"
-            Startup.mark("热点就绪")
-            Logs.core("热点已起来：${ssid()}，$where，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
-            Bluetooth.proceed()
-            Share.sync(app)
-            onChange?.run()
-        } else if (early) {
-            // 接着等系统开好：蓝牙那边照常走
-            started = true
-            Logs.core("热点提前起没成（$why），等系统开好 Wi-Fi 再起")
-        } else {
-            state = "-$why"
-            dhcpState = "-热点没起来"
-            failed(why)
+        starting = true
+        try {
+            val t = SystemClock.uptimeMillis()
+            val band5 = Prefs[Prefs.BAND] == 0
+            problem = ""
+            // 系统 Wi-Fi 已开时也立刻放行蓝牙，让蓝牙串口握手/鉴权与热点启动完全并行
+            if (!started) {
+                started = true
+                Bluetooth.proceed()
+            }
+            val car = RealCar()
+            val why = bring(File(app.filesDir, "run"), conf(), band5, car)
+            Logs.core("热点各步用时：${car.steps}防火墙和登记 ${laid(app)}")
+            if (why == null) {
+                up = true
+                quiet = true        // [IFACE_UP] 停的
+                rethink()
+                val where = "信道 ${channel(band5)}${if (!band5) "" else if (wide) "，40 MHz" else "，没换成 40 MHz，只有 20 MHz"}"
+                state = "+${ssid()}，$where"
+                dhcpState = "+已就绪"
+                Startup.mark("热点就绪")
+                Logs.core("热点已起来：${ssid()}，$where，用了 ${SystemClock.uptimeMillis() - t} 毫秒")
+                Bluetooth.proceed()
+                Share.sync(app)
+                onChange?.run()
+            } else if (early) {
+                // 接着等系统开好：蓝牙那边照常走
+                started = true
+                Logs.core("热点提前起没成（$why），等系统开好 Wi-Fi 再起")
+            } else {
+                state = "-$why"
+                dhcpState = "-热点没起来"
+                failed(why)
+            }
+        } finally {
+            starting = false
         }
     }
 
@@ -526,15 +543,20 @@ object Hotspot {
     private var dhcpRecoveredAt = -30_000L
 
     /** DHCP 程序退出了：统一转到 hotspot 线程处理，若系统 Wi-Fi 仍开启则自动尝试重建，避免行车中途热点永久失效。 */
-    private fun dhcpGone() {
+    internal fun dhcpGone(source: DhcpLink) {
         val h = handler ?: return
         h.post {
+            if (source !== link) return@post
+            link = null
+            source.close()
             if (!up) return@post
             up = false
             started = false
             state = "-已停"
             dhcpState = "-DHCP 程序退出了"
+            Share.stop()
             failed("DHCP 程序退出了，热点已停")
+            onChange?.run()
             val now = SystemClock.uptimeMillis()
             if (now - dhcpRecoveredAt >= 30_000L) {
                 dhcpRecoveredAt = now
@@ -652,7 +674,7 @@ object Hotspot {
  * DHCP 程序启动后先连上来，之后每发出一个地址就写一行；
  * 我们这头一关（或者 app 进程没了），它那头马上收到挂断，自己退出，所以不会留在外面。
  */
-class DhcpLink(private val path: File, private val onLease: (Lease) -> Unit, private val onGone: () -> Unit) {
+class DhcpLink(private val path: File, private val onLease: (Lease) -> Unit, private val onGone: (DhcpLink) -> Unit) {
     /** DHCP 程序连上来了。 */
     val ready = CountDownLatch(1)
 
@@ -669,30 +691,42 @@ class DhcpLink(private val path: File, private val onLease: (Lease) -> Unit, pri
         path.parentFile?.mkdirs()
         path.delete()   // 上次没删掉的
         val s = android.net.LocalSocket()
-        s.bind(android.net.LocalSocketAddress(path.path, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
+        val srv = try {
+            s.bind(android.net.LocalSocketAddress(path.path, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
+            android.net.LocalServerSocket(s.fileDescriptor)
+        } catch (e: Exception) {
+            runCatching { s.close() }
+            path.delete()
+            throw e
+        }
         holder = s
-        val srv = android.net.LocalServerSocket(s.fileDescriptor)
         server = srv
         Thread({ run(srv) }, "dhcp-link").apply { isDaemon = true }.start()
     }
 
     private fun run(srv: android.net.LocalServerSocket) {
         try {
-            val c = srv.accept()
-            peer = c
-            ready.countDown()
-            val r = java.io.BufferedReader(java.io.InputStreamReader(c.inputStream), 256)
-            while (true) {
-                val line = r.readLine() ?: break
-                onLease(Hotspot.parseLease(line) ?: continue)
+            srv.accept().use { c ->
+                synchronized(this) {
+                    if (server !== srv) return
+                    peer = c
+                    ready.countDown()
+                }
+                val r = java.io.BufferedReader(java.io.InputStreamReader(c.inputStream), 256)
+                while (server === srv) {
+                    val line = r.readLine() ?: break
+                    onLease(Hotspot.parseLease(line) ?: continue)
+                }
             }
         } catch (e: IOException) {
             // 我们自己关的，或者 DHCP 程序退出了
+        } finally {
+            if (server === srv) onGone(this)
         }
-        if (server != null) onGone()
     }
 
     /** 关掉连接：DHCP 程序随之退出。 */
+    @Synchronized
     fun close() {
         val srv = server ?: return
         server = null

@@ -50,7 +50,7 @@ abstract class HostJni @Inject constructor(private val exec: ExecOperations) : D
         val inc = File(javaHome.get(), "include")
         exec.exec {
             commandLine(
-                listOf("cc", "-std=c11", "-g", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-I${inc.path}") +
+                listOf("cc", "-std=c11", "-D_DEFAULT_SOURCE", "-g", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-I${inc.path}") +
                     inc.listFiles()!!.filter { it.isDirectory }.map { "-I${it.path}" } +
                     listOf("-o", library.get().asFile.path) + source.files.map { it.path },
             )
@@ -68,7 +68,7 @@ abstract class HostCTest @Inject constructor(private val exec: ExecOperations) :
     fun run() {
         exec.exec {
             commandLine(
-                "cc", "-std=c11", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                "cc", "-std=c11", "-D_DEFAULT_SOURCE", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 "-o", binary.get().asFile.path, test.get().asFile.path,
             )
         }
@@ -92,7 +92,7 @@ android {
         versionCode = 61
         versionName = "0.2.23"
         ndk { abiFilters += "armeabi-v7a" }
-        // 「调试」页列不列在左边：默认列，打包时加 -PdebugPage=false 就不列。发版的流程加了它。
+        // 发版时加 -PdebugPage=false，日志页的硬件自检入口跟随调试开关。
         buildConfigField("boolean", "DEBUG_PAGE", (findProperty("debugPage") != "false").toString())
         // 在线升级配置（参考 DiPlay）：默认绑定到自有仓库 GitHub Releases，也支持自建 DiPlay v1 服务，均可在应用内覆盖。
         val updateApiBase = ((findProperty("updateApiBaseUrl") as String?)
@@ -208,6 +208,8 @@ val hostJni = tasks.register<HostJni>("hostJni") {
 }
 
 tasks.withType<Test>().configureEach {
+    // Oracle JDK 的 JCE 初始化和 Robolectric 注入的 Conscrypt 会相互影响。每个测试类使用独立进程。
+    if (System.getProperty("java.vendor")?.contains("Oracle") == true) forkEvery = 1
     dependsOn(hostJni)
     systemProperty("camry.jni", hostJni.get().library.get().asFile.path)
     // 测试里假的先锋类库要像车机上的本地方法那样改传进来的 Integer 对象

@@ -38,6 +38,16 @@ object Car : HudFeed.Out {
 
     /** 当前车速（km/h）；取不到是 -1。哪个线程都能读。 */
     @Volatile var speed = -1
+        set(value) {
+            val previous = field
+            field = value
+            if ((previous == 0) != (value == 0) || (previous < 0) != (value < 0)) {
+                onMotionChanged?.let { main.post(it) }
+            }
+        }
+
+    /** 仅在未知、停车、行驶三种状态之间切换时通知主线程。 */
+    @Volatile var onMotionChanged: Runnable? = null
 
     /** 最近一次方向盘按键：0 上一首、1 下一首、2 播放暂停；没有是 -1。只在主线程读写。 */
     var key = -1
@@ -100,28 +110,59 @@ object Car : HudFeed.Out {
     // HUD 上当前的转向快照，打包为不可变对象保证跨线程原子可见
     private class ShownTurn(val maneuver: Int, val distance: Int, val road: String)
     @Volatile private var shown: ShownTurn? = null
-    // 仪表指南针。[heading]、[locations] 只在车机线程用
+    // 仪表指南针。[heading]、[locations] 及下方状态位只在车机线程读写
     private val heading = Heading()
     private var locations: LocationManager? = null
-    @Volatile private var following = false
+    private var prewarming = false
+    private var guiding = false
+    private var gpsListening = false
+    private var gyroOpen = false
+    private var compassSent = false
+    // 诊断页与日志只读快照（车机线程写）
+    @Volatile private var compassDir = -1
+    @Volatile private var compassMode = 0       // 0 未开 1 预热 2 导航
+    @Volatile private var compassRawFixes = 0
+    @Volatile private var compassIssue: String? = null
     // 四个回调都要写全：车机的系统里后三个没有默认实现，叫到没写的会崩
     private val onFix = object : LocationListener {
         override fun onLocationChanged(l: Location) {
-            if (!following) return            // 退订之前已经排上队的
+            if (!gpsListening) return         // 退订之前已经排上队的
+            if (compassRawFixes == 0) {
+                Logs.v {
+                    "指南针：收到首个 GPS 定位，hasBearing=${l.hasBearing()} bearing=${l.bearing} " +
+                        "hasSpeed=${l.hasSpeed()} gpsSpeed=${if (l.hasSpeed() && l.speed.isFinite()) (l.speed * 3.6f).toInt() else -1} 车速=$speed"
+                }
+            }
+            compassRawFixes++
+            compassIssue = null
             val first = heading.dir < 0
             val scale = heading.scale
+            val wasBogus = heading.bogusZero
             val moved = heading.fix(l, speed)
+            if (heading.dir >= 0f) compassDir = heading.dir.toInt()
+            if (!wasBogus && heading.bogusZero) Logs.core("指南针：GPS 航向恒为正北，自动改用两点位移计算方向")
             if (heading.scale != scale) Logs.core("指南针：转弯比例校到 ${heading.scale}")
             if (!moved) return
-            if (first) Logs.core("指南针：拿到方向 ${heading.dir.toInt()} 度（${if (l.hasBearing()) "GPS 给的" else "按两点位置算的"}）")
-            sendNavi()
+            if (first) Logs.core("指南针：拿到方向 ${heading.dir.toInt()} 度（${if (heading.fromBearing) "GPS 给的" else "按两点位置算的"}）")
+            if (guiding) {
+                compassSent = true
+                sendNavi()
+            }
         }
 
         @Deprecated("系统老接口")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-        override fun onProviderEnabled(provider: String) {}
-        override fun onProviderDisabled(provider: String) = Logs.warn("指南针：车机的 GPS 没开")
+        override fun onProviderEnabled(provider: String) {
+            if (compassIssue == "车机 GPS 没开") compassIssue = null
+        }
+        override fun onProviderDisabled(provider: String) {
+            compassIssue = "车机 GPS 没开"
+            Logs.warn("指南针：车机的 GPS 没开")
+        }
     }
+
+    /** 发给仪表的车头方向：只在导航开启指南针时带出，预热期间仅留内存不写仪表。 */
+    private fun meterDir(): Float = if (guiding) heading.dir else -1f
 
     /** 仪表要求重发时，等原厂那一次写完了，再把我们的箭头写回去。 */
     private val resend = Runnable {
@@ -129,7 +170,7 @@ object Car : HudFeed.Out {
         if (cur != null) {
             Logs.core("HUD 补发：动作 ${cur.maneuver}，${cur.distance} 米，${cur.road}")
             sendTurn(cur.maneuver, cur.distance, cur.road, ::turnResult)
-        } else if (heading.dir >= 0) {
+        } else if (meterDir() >= 0) {
             clearTurn(::turnResult)
         }
     }
@@ -146,7 +187,11 @@ object Car : HudFeed.Out {
         }
 
         override fun gyro(rate: Float, ms: Int) {
-            if (following && heading.gyro(rate, ms, speed)) sendNavi()
+            if (guiding && heading.gyro(rate, ms, speed)) {
+                compassDir = heading.dir.toInt()
+                compassSent = true
+                sendNavi()
+            }
         }
 
         override fun speed(kmh: Int) {
@@ -356,6 +401,21 @@ object Car : HudFeed.Out {
         return if (p.startsWith('+')) "+适配层服务" else nightState
     }
 
+    /** 指南针那一行的说明。 */
+    fun compassText(): String {
+        if (!Prefs.on(Prefs.COMPASS)) return "?已关闭"
+        val issue = compassIssue
+        if (issue != null) return "-$issue"
+        val dir = compassDir
+        val mode = compassMode
+        if (dir >= 0) return "+${if (mode == 2) "导航中" else "已预热"}，$dir°"
+        return when (mode) {
+            2 -> if (compassRawFixes > 0) "?导航中，等待起步" else "?导航中，等待定位"
+            1 -> if (compassRawFixes > 0) "?已预热，等待起步" else "?预热中，等待定位"
+            else -> "?投屏后预热"
+        }
+    }
+
     private fun pressed(k: Int) {
         key = k
         keyAt = System.currentTimeMillis()
@@ -373,7 +433,9 @@ object Car : HudFeed.Out {
         onCar(done) { p ->
             val amap = p.amap()
             val code = Turns.code(maneuver, amap)
-            val ok = p.turn(amap, code, distance, road, heading.dir)
+            val dir = meterDir()
+            if (dir >= 0f) compassSent = true
+            val ok = p.turn(amap, code, distance, road, dir)
             Logs.v { "HUD 发送：图标 $code，$distance 米，${if (ok) "已接收" else "没有接收"}" }
             if (ok) null else "仪表没有接收"
         }
@@ -381,7 +443,9 @@ object Car : HudFeed.Out {
 
     fun clearTurn(done: ((String?) -> Unit)?) {
         onCar(done) { p ->
-            val ok = p.clear(p.amap(), heading.dir)
+            val dir = meterDir()
+            if (dir >= 0f) compassSent = true
+            val ok = p.clear(p.amap(), dir)
             Logs.v { "HUD 发送：收回，${if (ok) "已接收" else "没有接收"}" }
             if (ok) null else "仪表没有接收"
         }
@@ -389,53 +453,111 @@ object Car : HudFeed.Out {
 
     /**
      * 手机导航期间（而且指南针开关开着）让仪表的指南针跟着车头转。每次导航信息变了都会叫，没变化就立刻返回。
-     * 只在这期间收 GPS 和陀螺仪。结束时把方向作废：不再更新的指针会指错，不如交还原厂。
-     * 所有状态切换统一在 car 线程内串行执行，避免快速重连时 follow/unfollow 乱序导致 GPS/陀螺仪泄漏。
+     * 所有状态切换统一在 car 线程内串行执行，避免快速重连时乱序导致 GPS/陀螺仪泄漏。
      */
     fun compass(on: Boolean) {
         val h = car ?: return
         h.post {
-            if (on == following) return@post
-            if (on) ensureConnected()
-            if (on) follow() else unfollow()
+            if (on == guiding) return@post
+            guiding = on
+            syncCompass(startedGuiding = on, stoppedGuiding = !on)
+        }
+    }
+
+    /**
+     * 投屏出首帧后后台预热 GPS：只更新内存里的 [heading]，不向仪表发方向也不开陀螺仪，
+     * 避免影响初始连接速度或覆盖原车导航；开始 CarPlay 导航时即可立即带出真实车头方向。
+     */
+    fun warmCompass(on: Boolean) {
+        val h = car ?: return
+        h.post {
+            if (on == prewarming) return@post
+            prewarming = on
+            syncCompass(startedGuiding = false, stoppedGuiding = false)
+        }
+    }
+
+    private fun syncCompass(startedGuiding: Boolean, stoppedGuiding: Boolean) {
+        val wantGps = prewarming || guiding
+        if (wantGps) ensureConnected()
+        if (wantGps && !gpsListening) startGps()
+        if (!wantGps && gpsListening) stopGps()
+
+        val wantGyro = guiding && gpsListening
+        if (wantGyro && !gyroOpen) startGyro()
+        if (!wantGyro && gyroOpen) stopGyro()
+
+        compassMode = if (guiding) 2 else if (prewarming) 1 else 0
+
+        if (startedGuiding && gpsListening && heading.dir >= 0f) {
+            compassSent = true
+            Logs.core("指南针：沿用预热方向 ${heading.dir.toInt()} 度")
+            sendNavi()
+        } else if (stoppedGuiding) {
+            val hadSent = compassSent
+            compassSent = false
+            // 有转向箭头时不重发 dir=-1f（Pioneer.turn 会把 -1f 截成正北 0°）；没箭头时再清仪表把指南针交还原厂
+            if (hadSent && shown == null) clearTurn(::turnResult)
         }
     }
 
     @SuppressLint("MissingPermission")        // 目标版本 22，安装时就给了
-    private fun follow() {
+    private fun startGps() {
         val loc = locations ?: return
+        compassRawFixes = 0
+        compassIssue = null
+        val enabled = try {
+            loc.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        } catch (_: Throwable) {
+            true
+        }
         try {
             loc.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, onFix, Looper.myLooper())
-            following = true
+            gpsListening = true
+            if (!enabled) {
+                compassIssue = "车机 GPS 没开"
+                Logs.warn("指南针：车机的 GPS 没开")
+            } else {
+                Logs.v { "指南针：开始接收 GPS（${if (guiding) "导航" else "预热"}）" }
+            }
         } catch (e: Throwable) {
-            Logs.warn("指南针用不了：${e.message ?: e.javaClass.simpleName}")
-            return
-        }
-        // 接不上不影响别的，只是指针 1 秒才动一次
-        val looper = Looper.myLooper() ?: return
-        attempt("gyro", "陀螺仪类库") {
-            pioneer?.closeGyro()
-            pioneer?.openGyro(fromCar, looper)
-            "+已接上"
+            val why = e.message ?: e.javaClass.simpleName
+            compassIssue = why
+            Logs.warn("指南针用不了：$why")
         }
     }
 
-    private fun unfollow() {
-        following = false
+    private fun stopGps() {
+        gpsListening = false
         try {
             locations?.removeUpdates(onFix)
         } catch (e: Throwable) {
             Logs.warn("停止 GPS 指南针失败：${e.message ?: e.javaClass.simpleName}")
         }
+        heading.reset()
+        compassDir = -1
+        compassRawFixes = 0
+        compassIssue = null
+    }
+
+    private fun startGyro() {
+        val looper = Looper.myLooper() ?: return
+        // 接不上不影响别的，只是指针 1 秒才动一次
+        val res = attempt("gyro", "陀螺仪类库") {
+            pioneer?.closeGyro()
+            pioneer?.openGyro(fromCar, looper)
+            "+已接上"
+        }
+        gyroOpen = res.startsWith('+')
+    }
+
+    private fun stopGyro() {
+        gyroOpen = false
         try {
             pioneer?.closeGyro()
         } catch (e: Throwable) {
             Logs.warn("停止陀螺仪失败：${e.message ?: e.javaClass.simpleName}")
         }
-        val sent = heading.dir >= 0
-        heading.reset()
-        // 若正在显示 HUD 转向箭头，用 sendNavi() 保留箭头、只清指南针方向，避免误擦当前转向提示
-        if (sent) sendNavi()
     }
 
     /** 把现在该有的重发一遍：有箭头就连箭头带方向，没有就只发方向，仪表上别人留下的箭头会清掉。 */
@@ -536,6 +658,12 @@ object Car : HudFeed.Out {
         Logs.core("HUD 收回：$why")
         shown = null
         clearTurn(::turnResult)
+    }
+
+    /** 投屏结束时收回当前显示的 HUD 箭头并停止指南针；没显示箭头时只停指南针。哪条线程都能调。 */
+    fun stopNavigation(why: String) {
+        if (shown != null) clear(why)
+        compass(false)
     }
 
     private fun turnResult(problem: String?) {

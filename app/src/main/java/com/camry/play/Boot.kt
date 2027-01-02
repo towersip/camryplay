@@ -27,15 +27,18 @@ class Boot : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
         if (action != RESUME && action != Intent.ACTION_BOOT_COMPLETED) return
+        if (!Prefs.on(Prefs.AUTO_START)) return
         // 同一次上电的另一条配对通知（BOOT_COMPLETED + RESUME）在 60 秒内去重；
         // 若是短时熄火再上电收到同一种通知（且超过 5 秒防抖），按新一次上电放行
         val elapsed = since()
         if (elapsed in 0 until (if (action == openedAction) REPEAT_MS else SAME_MS)) return
-        val cycle = ++generation
-        openedAt = SystemClock.elapsedRealtime()
-        openedAction = action
+        val cycle = synchronized(cycleLock) {
+            openedAt = SystemClock.elapsedRealtime()
+            openedAction = action
+            home = false
+            ++generation
+        }
         Startup.mark("收到上电通知")
-        home = false
         val app = context.applicationContext
         Wired.check(app)
         val main = Handler(Looper.getMainLooper())
@@ -47,7 +50,7 @@ class Boot : BroadcastReceiver() {
         fun go(how: String) {
             if (done || generation != cycle) return
             done = true
-            if (!Video.front) open(app, "车机上电，自动打开（${intent.action?.substringAfterLast('.')}，$how）")
+            if (!Video.front && Prefs.on(Prefs.AUTO_START)) open(app, "车机上电，自动打开（${intent.action?.substringAfterLast('.')}，$how）")
         }
         FlowPage.hold { main.post { go("挡住了原厂桌面") } }
         main.postDelayed({ go("没挡住原厂桌面") }, AFTER_HOME_MS)
@@ -107,6 +110,7 @@ class Boot : BroadcastReceiver() {
 
         /** 同一进程短时再次上电，上一轮排队的任务随即失效。只在主线程递增。 */
         @Volatile private var generation = 0L
+        private val cycleLock = Any()
 
         /** 每次上电只回来一次。 */
         @Volatile
@@ -132,9 +136,14 @@ class Boot : BroadcastReceiver() {
         internal fun look(app: Context, wait: Long, cycle: Long = generation) {
             for (i in 0 until 3) {
                 if (i > 0) Thread.sleep(wait)
-                if (cycle != generation || Video.front || home) return
-                if (showing(HOME) && cycle == generation) {
-                    home = true
+                if (cycle != generation || Video.front || home || !Prefs.on(Prefs.AUTO_START)) return
+                if (showing(HOME)) {
+                    // 原厂查询可能阻塞。恢复前台、再次上电和多次 onPause 都可能发生在等待期间。
+                    synchronized(cycleLock) {
+                        if (cycle != generation || Video.front || home || since() !in 0 until HOME_MS ||
+                            !Prefs.on(Prefs.AUTO_START)) return
+                        home = true
+                    }
                     return open(app, "原厂桌面启动时盖住了我们，回到前台")
                 }
             }
@@ -182,10 +191,14 @@ class Boot : BroadcastReceiver() {
 
         private fun open(context: Context, why: String) {
             Logs.core(why)
-            context.startActivity(
-                Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
-            )
+            try {
+                context.startActivity(
+                    Intent(context, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+                )
+            } catch (e: RuntimeException) {
+                Logs.warn("系统未能打开界面：${e.message}")
+            }
         }
 
         /** 让接收器跟着「开机自启」开关走。系统记着这个状态，卸载时一起清掉。 */

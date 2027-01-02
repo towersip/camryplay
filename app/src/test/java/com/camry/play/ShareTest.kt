@@ -60,6 +60,41 @@ class ShareTest {
     }
 
     @Test
+    fun stopAlsoClosesAnAcceptedRequestAcrossRestart() {
+        // 让第一条请求停在半行，避免仅测试还没 accept 的连接。
+        Socket(local, Share.port).use { s ->
+            s.soTimeout = 1500
+            s.getOutputStream().write("GET /status HTTP/1.1\r\n".toByteArray())
+            val client = Share::class.java.getDeclaredField("client").apply { isAccessible = true }
+            val until = System.nanoTime() + 2_000_000_000L
+            while (synchronized(Share) { client.get(null) == null } && System.nanoTime() < until) Thread.sleep(5)
+            assertTrue(synchronized(Share) { client.get(null) != null })
+            Share.stop()
+            start()
+            try {
+                s.getOutputStream().write("\r\n".toByteArray())
+                assertEquals(-1, s.getInputStream().read())
+            } catch (_: java.net.SocketException) {
+                // 已被服务端关闭。
+            }
+            assertTrue(get("/status").startsWith("HTTP/1.1 200"))
+        }
+    }
+
+    @Test
+    fun statusKeepsSpecialCharactersInThePhoneName() {
+        val name = "A\nB\t\\\""
+        Session.begin(name, 1000)
+        try {
+            Session.reach(Session.STAGES - 1, 2000)
+            val body = get("/status").substringAfter("\r\n\r\n")
+            assertEquals("$name · 已连接", org.json.JSONObject(body).getString("state"))
+        } finally {
+            Session.end()
+        }
+    }
+
+    @Test
     fun refusesEverythingElse() {
         assertTrue(get("/shot").startsWith("HTTP/1.1 503 "))          // 截图要等 root 通道
         assertTrue(get("/etc/passwd").startsWith("HTTP/1.1 404 "))

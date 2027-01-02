@@ -40,6 +40,7 @@ object UpdateStore {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
+    @Synchronized
     fun clientId(context: Context): String {
         val sp = prefs(context)
         sp.getString(KEY_CLIENT_ID, null)?.takeIf { it.length == 10 }?.let { return it }

@@ -8,6 +8,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import org.json.JSONObject
 
 /**
  * 「发到手机」：调试模式开着时，在热点地址上起一个只读小网页。
@@ -19,6 +20,7 @@ object Share {
 
     @Volatile
     private var server: ServerSocket? = null
+    private var client: Socket? = null
 
     val running: Boolean get() = server != null
 
@@ -29,6 +31,7 @@ object Share {
      * 该开就开、该关就关：手机端网页只在调试模式开着、热点也起来了的时候开。
      * 调试开关变了、热点起来或停了的时候调，哪条线程都行。
      */
+    @Synchronized
     fun sync(context: Context) {
         if (Prefs.on(Prefs.DEBUG) && Hotspot.up) start(context.applicationContext, InetAddress.getByName(Hotspot.ADDRESS)) else stop()
     }
@@ -37,7 +40,12 @@ object Share {
     @Synchronized
     fun start(context: Context, address: InetAddress, port: Int = PORT) {
         if (server != null) return
-        val page = context.assets.open("share.html").use { it.readBytes() }
+        val page = try {
+            context.assets.open("share.html").use { it.readBytes() }
+        } catch (e: IOException) {
+            Logs.warn("手机端网页读取失败：${e.message}")
+            return
+        }
         val s = try {
             ServerSocket(port, 4, address)
         } catch (e: Exception) {
@@ -53,6 +61,8 @@ object Share {
     fun stop() {
         val s = server ?: return
         server = null
+        runCatching { client?.close() }
+        client = null
         try {
             s.close()
         } catch (e: Exception) {
@@ -64,8 +74,16 @@ object Share {
         while (!s.isClosed) {
             try {
                 s.accept().use { c ->
-                    c.soTimeout = 5000
-                    handle(c, page)
+                    synchronized(this) {
+                        if (server !== s) return
+                        client = c
+                    }
+                    try {
+                        c.soTimeout = 5000
+                        handle(c, page)
+                    } finally {
+                        synchronized(this) { if (client === c) client = null }
+                    }
                 }
             } catch (e: Exception) {
                 // 监听被关掉，或者这一个请求读写出错：都不用管，接着等下一个。
@@ -75,6 +93,7 @@ object Share {
 
     private fun handle(c: Socket, page: ByteArray) {
         val path = requestPath(c.getInputStream()) ?: return
+        if (c.isClosed) return
         val out = c.getOutputStream()
         when (path.substringBefore('?')) {
             "/" -> send(out, "200 OK", "text/html; charset=utf-8", page)
@@ -135,8 +154,8 @@ object Share {
             Session.CONNECTING -> "连接中"
             else -> "未连接"
         }
-        return "{\"state\":\"" + state.replace("\\", "").replace("\"", "") + "\",\"version\":\"" + BuildConfig.VERSION_NAME +
-            "\",\"core\":" + Logs.core.seq + ",\"all\":" + Logs.all.seq + "}"
+        return JSONObject().put("state", state).put("version", BuildConfig.VERSION_NAME)
+            .put("core", Logs.core.seq).put("all", Logs.all.seq).toString()
     }
 
     private const val RUN = "/data/data/" + BuildConfig.APPLICATION_ID + "/files/run"

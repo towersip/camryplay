@@ -43,6 +43,66 @@ class VideoTest {
         throw IllegalStateException("媒体服务没起来")
     }
 
+    @Test
+    fun onlyOneFirstFramePerConnectionWhileInBackground() {
+        val previous = Video.host
+        val callbacks = AtomicInteger()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            Video.host = object : Video.Host {
+                override fun onFirstFrame(shown: Boolean) {
+                    assertTrue(!shown)
+                    callbacks.incrementAndGet()
+                }
+                override fun needKeyFrame() {}
+                override fun log(msg: String) {}
+            }
+            repeat(50) { round ->
+                Video.begin()
+                val ready = java.util.concurrent.CyclicBarrier(2)
+                List(2) {
+                    pool.submit {
+                        ready.await(3, TimeUnit.SECONDS)
+                        Video.frame(java.nio.ByteBuffer.allocate(1), true)
+                    }
+                }.forEach { it.get(5, TimeUnit.SECONDS) }
+                assertEquals(round + 1, callbacks.get())
+            }
+        } finally {
+            pool.shutdownNow()
+            Video.host = previous
+            Video.begin()
+        }
+    }
+
+    @Test
+    fun firstFrameCallbackDoesNotHoldVideoLock() {
+        val previous = Video.host
+        val entered = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        try {
+            Video.host = object : Video.Host {
+                override fun onFirstFrame(shown: Boolean) {
+                    entered.countDown()
+                    val t = Thread { Video.begin() }
+                    t.start()
+                    t.join(2000)
+                    assertTrue("onFirstFrame 回调期间不能持有 Video.lock", !t.isAlive)
+                    done.countDown()
+                }
+                override fun needKeyFrame() {}
+                override fun log(msg: String) {}
+            }
+            Video.begin()
+            Video.frame(java.nio.ByteBuffer.allocate(1), true)
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertTrue(done.await(3, TimeUnit.SECONDS))
+        } finally {
+            Video.host = previous
+            Video.begin()
+        }
+    }
+
     /** 一直建不成：试够次数就停，界面回来再重新数。 */
     @Test
     fun givesUpAfterSomeTries() {

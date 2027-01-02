@@ -21,6 +21,7 @@ import com.camry.play.R
 import com.camry.play.Session
 import com.camry.play.update.UpdateChannel
 import com.camry.play.update.UpdateClient
+import com.camry.play.update.UpdateInstaller
 import com.camry.play.update.UpdateStage
 import com.camry.play.update.UpdateStore
 import com.camry.play.update.UpdateUploadServer
@@ -222,7 +223,11 @@ fun updateSheet(a: MainActivity): View {
                 subLine.text = "核对 SHA-256 摘要、包名与签名证书一致性"
             }
             UpdateStage.READY -> {
-                stateLine.text = Updater.message.ifEmpty { "更新包已就绪，可立即安装" }
+                // 车速提示在下方随当前状态刷新，不能继续显示上次拦截的原因。
+                stateLine.text = when (val msg = Updater.message) {
+                    "", UpdateInstaller.SPEED_UNKNOWN, UpdateInstaller.MOVING -> "更新包已就绪"
+                    else -> msg
+                }
                 stateLine.setTextColor(c.ok)
                 val shaShort = ver?.sha256?.take(16)?.let { "SHA-256: $it…" } ?: ""
                 val saved = ver?.exportedPath?.let { " · 已备份至外部目录" } ?: ""
@@ -273,14 +278,16 @@ fun updateSheet(a: MainActivity): View {
                 foot.addZ(a.btn("请稍候", 0, Btn.OFF), WRAP, 62)
             }
             UpdateStage.READY -> {
-                val moving = Car.speed > 0
-                if (moving) {
-                    subLine.text = "行车中（${Car.speed} km/h）禁止重启车机，请安全停车后再安装"
+                val speed = Car.speed
+                val blocked = UpdateInstaller.rebootBlockReason(speed)
+                if (blocked != null) {
+                    subLine.text = blocked
                     subLine.setTextColor(c.warnTx)
                 }
                 foot.addZ(a.btn("系统安装器", R.drawable.ic_update, Btn.CTL2) { Updater.installSystem(a) }, WRAP, 62)
-                if (moving) {
-                    foot.addZ(a.btn("停车后可重启安装", R.drawable.ic_power, Btn.OFF), WRAP, 62)
+                if (blocked != null) {
+                    val label = if (speed < 0) "等待车速信号" else "停车后可重启安装"
+                    foot.addZ(a.btn(label, R.drawable.ic_power, Btn.OFF), WRAP, 62)
                 } else {
                     if (armedRoot) {
                         foot.add(a.label("3 秒后取消", 19, c.mu))
@@ -313,9 +320,20 @@ fun updateSheet(a: MainActivity): View {
 
     renderFn = ::render
     val listener = Runnable { if (body.isAttachedToWindow) render() }
+    val motion = Runnable {
+        if (body.isAttachedToWindow && Updater.stage == UpdateStage.READY) {
+            body.removeCallbacks(disarmRoot)
+            armedRoot = false
+            render()
+        }
+    }
     body.whileAttached(
-        { Updater.listen(listener); render() },
-        { Updater.unlisten(listener); body.removeCallbacks(disarmRoot) },
+        { Updater.listen(listener); Car.onMotionChanged = motion; render() },
+        {
+            if (Car.onMotionChanged === motion) Car.onMotionChanged = null
+            Updater.unlisten(listener)
+            body.removeCallbacks(disarmRoot)
+        },
     )
     return a.modal(900, body)
 }

@@ -20,7 +20,7 @@ class CryptoTest {
     private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
-    private val hostLib = "/usr/lib/libboringssl.dylib"
+    private val hostLib = HostNative.cryptoLib
 
     private fun native() {
         val jni = System.getProperty("camry.jni")

@@ -261,7 +261,7 @@ class AirPlayTest {
         box.close()
         waiter.join(5000)
         assertFalse(waiter.isAlive)
-        assertTrue(box.command(a)); assertNull(box.take(got))
+        assertFalse(box.command(a)); assertNull(box.take(got))
     }
 
     @Test
@@ -323,7 +323,7 @@ class AirPlayTest {
     @Test
     fun opusThroughTheSystemLibrary() {
         val jni = System.getProperty("camry.jni")
-        val lib = "/opt/homebrew/lib/libopus.dylib"
+        val lib = System.getProperty("camry.opus") ?: "/opt/homebrew/lib/libopus.dylib"
         assumeTrue(jni != null && File(jni).exists() && File(lib).exists())
         assertNull(com.camry.play.carplay.Opus.load(null, jni, lib))
         val opus = com.camry.play.carplay.Opus
@@ -434,14 +434,71 @@ class AirPlayTest {
     private fun plist(v: Any?) = Plist.encode(v)
 
     @Test
-    fun wholeSessionOverLoopback() {
+    fun stopClosesPendingHandshakesEvenWhenImmediatelyRelistening() {
+        val car = Car()
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val config = Info.Config("Toyota", "Camry", "Toyota", mac, 1280, 720, 200, 30, ByteArray(10), "Toyota")
+        val air = AirPlay(config, Identity(ByteArray(32), ByteArray(64), mac), Store(), car, { ByteArray(it) }, car)
+        try {
+            repeat(10) {
+                val port = air.start(0, local)
+                assertEquals(port, air.start(0, local))
+                Socket(local, port).use { s ->
+                    s.soTimeout = 2000
+                    val wire = Wire(s)
+                    assertTrue(wire.ask("GET /info RTSP/1.0\r\nCSeq: 1").first.contains("200 OK"))
+                    air.stop()
+                    assertEquals(0, air.port)
+                    air.start(0, local)
+                    assertEquals(-1, s.getInputStream().read())
+                }
+            }
+            assertTrue(car.events.isEmpty())
+        } finally {
+            air.stop()
+        }
+    }
+
+    @Test
+    fun disconnectCancelsPendingHandshakeWithoutStoppingListener() {
+        val car = Car()
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val cfg = Info.Config("Toyota", "Camry", "Toyota", mac, 1280, 720, 200, 30, ByteArray(10), "Toyota")
+        val air = AirPlay(cfg, Identity(ByteArray(32), ByteArray(64), mac), Store(), car, { ByteArray(it) }, car)
+        val port = air.start(0, local)
+        try {
+            for (reason in listOf("手动断开连接", "切换手机")) {
+                Socket(local, port).use { s ->
+                    s.soTimeout = 2000
+                    assertTrue(Wire(s).ask("GET /info RTSP/1.0\r\nCSeq: 1").first.contains("200 OK"))
+                    assertTrue(air.active)
+                    air.disconnect(reason)
+                    assertFalse(air.active)
+                    assertEquals(-1, s.getInputStream().read())
+                    assertEquals(port, air.port)
+                }
+            }
+            assertTrue(car.events.isEmpty())
+        } finally {
+            air.stop()
+        }
+    }
+
+    @Test
+    fun wholeSessionOverLoopback() = loopback(stall = false)
+
+    @Test
+    fun recordBeforeScreenDoesNotCancelSetupDeadline() = loopback(stall = true)
+
+    private fun loopback(stall: Boolean) {
         native()
         val id = identity()
         val store = Store()
         val car = Car()
         val cfg = Info.Config("Toyota", "Camry", "Toyota", "AA:BB:CC:DD:EE:FF", 1280, 720, 200, 30, ByteArray(10) { 9 }, "Toyota")
         var seed = 0
-        val air = AirPlay(cfg, id, store, car, { n -> ByteArray(n) { (it * 7 + ++seed).toByte() } }, car)
+        val air = AirPlay(cfg, id, store, car, { n -> ByteArray(n) { (it * 7 + ++seed).toByte() } }, car,
+            setupTimeoutMs = if (stall) 2000L else 20_000L)
         val port = air.start(0, local)
         try {
             // 手机的长期密钥，车机已经认识
@@ -529,7 +586,7 @@ class AirPlayTest {
                 ((hids[0] as Map<*, *>)["hidDescriptor"] as ByteArray).hex(),
             )
             assertEquals(
-                hex("05 0C 09 01 A1 01 15 00 25 06 05 0C 0A 00 00 0A B0 00 0A B1 00 0A CD 00 0A B5 00 0A B6 00 0A 9E 02 75 08 95 01 81 00 C0").hex(),
+                hex("05 0C 09 01 A1 01 15 00 25 07 05 0C 0A 00 00 0A B0 00 0A B1 00 0A CD 00 0A B5 00 0A B6 00 0A 9E 02 0A 23 02 75 08 95 01 81 00 C0").hex(),
                 ((hids[1] as Map<*, *>)["hidDescriptor"] as ByteArray).hex(),
             )
             assertEquals(
@@ -553,6 +610,22 @@ class AirPlayTest {
             assertEquals(mapOf("type" to "setNightMode", "params" to mapOf("nightMode" to false)), first.second)
             air.nightMode(true)
             assertEquals(mapOf("type" to "setNightMode", "params" to mapOf("nightMode" to true)), command().second)
+
+            if (stall) {
+                try {
+                    c.ask("RECORD rtsp://x RTSP/1.0\r\nCSeq: 8")
+                    assertEquals("record", car.next())
+                    Thread.sleep(1000)
+                    c.ask("OPTIONS * RTSP/1.0\r\nCSeq: 9")
+                    assertEquals("end 手机建流超时", car.events.poll(3, TimeUnit.SECONDS))
+                    assertFalse(air.active)
+                    assertNull(c.read())
+                } finally {
+                    e.socket.close()
+                    c.socket.close()
+                }
+                return
+            }
 
             // 触摸：一个手指按在 (640, 360)
             val touch = TouchReport()
@@ -587,6 +660,11 @@ class AirPlayTest {
             assertEquals("04", (command().second["hidReport"] as ByteArray).hex())
             val up = command().second
             assertEquals("2a2a2a2c", up["uuid"]); assertEquals("00", (up["hidReport"] as ByteArray).hex())
+            assertTrue(air.homeKey())
+            for (n in listOf("07", "00")) command().second.let {
+                assertEquals("2a2a2a2c", it["uuid"])
+                assertEquals(n, (it["hidReport"] as ByteArray).hex())
+            }
 
             // 电话键：接听、挂断，都是按下再松开
             assertTrue(air.phoneKey(Info.PHONE_HOOK)); assertTrue(air.phoneKey(Info.PHONE_DROP))
@@ -789,7 +867,8 @@ class AirPlayTest {
             // ---- 手机断开：会话结束，各条流的连接都被关掉；监听还在
             c.socket.close()
             // 会话结束时还开着的那一路音频也关掉
-            assertEquals(setOf("end 手机断开了连接", "audio close 2"), setOf(car.next(), car.next()))
+            assertEquals("audio close 2", car.next())
+            assertEquals("end 手机断开了连接", car.next())
             assertEquals(-1, screen.getInputStream().read())
             assertNull(e.read())
             Crypto.aeadFree(key)
@@ -810,6 +889,110 @@ class AirPlayTest {
             assertTrue(car.events.isEmpty())
         } finally {
             air.stop()
+        }
+    }
+
+    /** 手机刚连上投屏端口进入握手（未完成 pair-verify）时 active 立刻为真，断开后归假，供蓝牙 noShow 避免误催。 */
+    @Test
+    fun activeTracksPendingHandshakeLifecycle() {
+        val car = Car()
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val config = Info.Config("Toyota", "Camry", "Toyota", mac, 1280, 720, 200, 30, ByteArray(10), "Toyota")
+        val air = AirPlay(config, Identity(ByteArray(32), ByteArray(64), mac), Store(), car, { ByteArray(it) }, car)
+        val port = air.start(0, local)
+        try {
+            assertFalse(air.active)
+            Socket(local, port).use { s ->
+                val wire = Wire(s)
+                assertTrue(wire.ask("GET /info RTSP/1.0\r\nCSeq: 1").first.contains("200 OK"))
+                assertTrue("正在握手的连接应使 active 为真", air.active)
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (air.active && System.nanoTime() < deadline) Thread.sleep(10)
+            assertFalse("握手连接关闭后 active 应恢复为假", air.active)
+        } finally {
+            air.stop()
+        }
+    }
+
+    /** finished() 在回调 onSessionEnd 前会与 audioOwners 同步并清槽，确保并发 openAudio 不会晚于 Audio.end() 打开新音轨。 */
+    @Test
+    fun finishedSerializesWithOpenAudioAndClearsOwnersBeforeSessionEnd() {
+        val order = java.util.Collections.synchronizedList(ArrayList<String>())
+        val openEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseOpen = java.util.concurrent.CountDownLatch(1)
+        var airRef: AirPlay? = null
+        val host = object : AirPlay.Host {
+            override fun log(msg: String) {}
+            override fun onSession(phone: String) {}
+            override fun onRecord() {}
+            override fun onCommand(type: String, params: Map<*, *>?) {}
+            override fun onTunnelOpen() {}
+            override fun onTunnel(buf: ByteArray, off: Int, len: Int) {}
+            override fun onVideoConfig(sets: ByteArray) {}
+            override fun onVideoFrame(buf: java.nio.ByteBuffer, key: Boolean) {}
+            override fun onAudioOpen(id: Int, type: Int, audioType: String, format: Int, input: Boolean, frames: Int): Boolean {
+                order.add("open-start")
+                openEntered.countDown()
+                releaseOpen.await(3, TimeUnit.SECONDS)
+                order.add("open-end")
+                return false
+            }
+            override fun onAudio(id: Int, buf: ByteArray, off: Int, len: Int) {}
+            override fun onAudioClose(id: Int) { order.add("close") }
+            override fun onSessionEnd(reason: String) {
+                val owners = AirPlay::class.java.getDeclaredField("audioOwners").apply { isAccessible = true }.get(airRef) as Array<*>
+                assertTrue("onSessionEnd 前应清空该会话占用的 audioOwners 槽位", owners.all { it == null })
+                order.add("session-end")
+            }
+        }
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val config = Info.Config("Toyota", "Camry", "Toyota", mac, 1280, 720, 200, 30, ByteArray(10), "Toyota")
+        val air = AirPlay(config, Identity(ByteArray(32), ByteArray(64), mac), Store(), Car(), { ByteArray(it) }, host)
+        airRef = air
+        val fakeSock = object : Socket() {
+            override fun getInetAddress(): InetAddress = local
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+        }
+        val sessionCls = Class.forName("com.camry.play.carplay.AirPlay\$Session")
+        val session = sessionCls.getDeclaredConstructor(AirPlay::class.java, Socket::class.java)
+            .apply { isAccessible = true }.newInstance(air, fakeSock)
+        AirPlay::class.java.getDeclaredField("session").apply { isAccessible = true }.set(air, session)
+        val audioCls = Class.forName("com.camry.play.carplay.AirPlay\$Session\$AudioStream")
+        val staleStream = audioCls.getDeclaredConstructor(
+            sessionCls, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            String::class.java, Long::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+        ).apply { isAccessible = true }.newInstance(session, 0, 102, "media", 1L, 48000, 0)
+        val owners = AirPlay::class.java.getDeclaredField("audioOwners").apply { isAccessible = true }.get(air)!!
+        java.lang.reflect.Array.set(owners, 0, staleStream)
+        val openAudio = sessionCls.getDeclaredMethod("openAudio", Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, Map::class.java)
+            .apply { isAccessible = true }
+        val finished = AirPlay::class.java.getDeclaredMethod("finished", sessionCls, String::class.java)
+            .apply { isAccessible = true }
+
+        try {
+            val tOpen = Thread {
+                openAudio.invoke(session, 102, 1L, mapOf("audioFormat" to 0x8000L, "audioType" to "media"))
+            }
+            tOpen.start()
+            assertTrue(openEntered.await(3, TimeUnit.SECONDS))
+
+            val tFinish = Thread { finished.invoke(air, session, "断线") }
+            tFinish.start()
+            Thread.sleep(60)
+            assertEquals("openAudio 持有 audioOwners 期间 onSessionEnd 不应抢跑", listOf("open-start"), order.toList())
+            releaseOpen.countDown()
+            tOpen.join(3000)
+            tFinish.join(3000)
+            assertEquals(listOf("open-start", "open-end", "close", "session-end"), order.toList())
+
+            // 旧音轨晚一步退出时不应再重复回调 onAudioClose
+            audioCls.getDeclaredMethod("finish").apply { isAccessible = true }.invoke(staleStream)
+            // 会话结束后再调 openAudio 必须直接拒绝，不回调 host.onAudioOpen
+            assertNull(openAudio.invoke(session, 102, 2L, mapOf("audioFormat" to 0x8000L, "audioType" to "media")))
+            assertEquals(listOf("open-start", "open-end", "close", "session-end"), order.toList())
+        } finally {
+            audioCls.getMethod("close").invoke(staleStream)
         }
     }
 }

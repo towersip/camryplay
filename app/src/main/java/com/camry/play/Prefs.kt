@@ -68,6 +68,7 @@ object Prefs {
     }
 
     /** 一段要长期记住的文字（热点名、密码）。第一次用时由 [make] 生成并存下来。 */
+    @Synchronized
     fun text(key: String, make: () -> String): String {
         sp.getString(key, null)?.let { return it }
         val v = make()

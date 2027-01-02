@@ -22,6 +22,7 @@ import com.camry.play.ui.updateSheet
 import com.camry.play.ui.updateSourceSheet
 import com.camry.play.ui.uploadSheet
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -44,8 +45,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [25], qualifiers = "w1280dp-h720dp-land-mdpi")
 class UpdateTest {
+    private var originalSpeed = -1
+
+    @Before
+    fun saveSpeed() {
+        originalSpeed = Car.speed
+    }
+
     @After
     fun tearDown() {
+        Car.speed = originalSpeed
         Updater.resetForTest()
         UpdateUploadServer.stop()
         UpdateInstaller.rootRunner = Root::run
@@ -189,11 +198,11 @@ class UpdateTest {
 
     @Test
     fun resolvesEndpointsAcrossDiPlayStaticJsonAndGitHub() {
-        assertEquals("towersip/camryplay", BuildConfig.UPDATE_GITHUB_REPO)
-
-        val defaultEp = UpdateClient.resolveEndpoint("", UpdateChannel.STABLE, "id1")
-        assertEquals("https://api.github.com/repos/towersip/camryplay/releases/latest", defaultEp.url)
-        assertEquals("https://github.com/towersip/camryplay/releases/latest/download/latest.json", defaultEp.fallbackUrl)
+        val repo = BuildConfig.UPDATE_GITHUB_REPO
+        assertTrue(repo.matches(Regex("[^/]+/[^/]+")))
+        val defaultEp = UpdateClient.resolveEndpoint("", UpdateChannel.STABLE, "id1", defaultApiBase = "")
+        assertEquals("https://api.github.com/repos/$repo/releases/latest", defaultEp.url)
+        assertEquals("https://github.com/$repo/releases/latest/download/latest.json", defaultEp.fallbackUrl)
 
         val diplay = UpdateClient.resolveEndpoint("https://upd.example.com/", UpdateChannel.BETA, "AbC1234567", "", "camryplay", "towersip/camryplay")
         assertEquals("https://upd.example.com/api/v1/apps/camryplay/android/beta/latest?id=AbC1234567", diplay.url)
@@ -210,6 +219,34 @@ class UpdateTest {
         val ghBeta = UpdateClient.resolveEndpoint("https://github.com/user/fork", UpdateChannel.BETA, "id1")
         assertEquals("https://api.github.com/repos/user/fork/releases?per_page=10", ghBeta.url)
         assertNull(ghBeta.fallbackUrl)
+    }
+
+    @Test
+    fun cancellingARedirectDoesNotOpenTheNextConnection() {
+        val out = File(RuntimeEnvironment.getApplication().cacheDir, "redirect-cancel.apk")
+        val cancelled = AtomicBoolean(false)
+        var attempts = 0
+        val conn = java.util.concurrent.atomic.AtomicReference<java.net.HttpURLConnection?>()
+        try {
+            UpdateClient.download("https://example.org/apk", out, cancelled, { url ->
+                attempts++
+                object : java.net.HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    override fun getResponseCode(): Int {
+                        cancelled.set(true)
+                        return 302
+                    }
+                    override fun getHeaderField(name: String) = "/other"
+                }
+            }, conn) { _, _ -> }
+            org.junit.Assert.fail("取消后不应继续下载")
+        } catch (_: DownloadCancelledException) {
+            assertEquals(1, attempts)
+            assertNull(conn.get())
+            assertFalse(out.exists())
+        }
     }
 
     @Test
@@ -311,6 +348,12 @@ class UpdateTest {
         UpdateInstaller.rootRunner = { cmd -> ran.add(cmd); null }
         val ctx = RuntimeEnvironment.getApplication()
         val apk = File(ctx.cacheDir, "sample.apk").apply { writeBytes(byteArrayOf(0x50, 0x4B)) }
+        Car.speed = -1
+        assertTrue(UpdateInstaller.installWithRoot(ctx, apk, rebootAfter = true)!!.contains("无法确认车速"))
+        assertTrue(ran.isEmpty())
+        assertFalse(File(ctx.filesDir, "update/pending.apk").exists())
+        assertTrue(apk.isFile)
+        Car.speed = 0
         assertNull(UpdateInstaller.installWithRoot(ctx, apk, rebootAfter = true))
         assertEquals(1, ran.size)
         assertEquals(UpdateInstaller.CMD_INSTALL_REBOOT, ran[0])

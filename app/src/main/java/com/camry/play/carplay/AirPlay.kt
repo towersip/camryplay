@@ -12,6 +12,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -31,6 +34,7 @@ class AirPlay(
     private val auth: Iap2Session.Auth,
     private val random: (Int) -> ByteArray,
     private val host: Host,
+    private val setupTimeoutMs: Long = 20_000L,
 ) {
     interface Host {
         fun log(msg: String)
@@ -72,7 +76,7 @@ class AirPlay(
         /** 这一路音频在 [nowNs] 时刻实际已经播出的 RTP 采样位置；未提供时返回 -1L，退回时间推算。 */
         fun onAudioSampleTime(id: Int, nowNs: Long): Long = -1L
 
-        /** 这一路关了。和 [onAudio] 在同一个线程上，所以两者不会同时发生。 */
+        /** 这一路只关一次。与 [onAudio] 互斥，且先于 [onSessionEnd]。 */
         fun onAudioClose(id: Int)
 
         /** 会话结束。监听还开着，手机可以再连。 */
@@ -87,6 +91,14 @@ class AirPlay(
         const val MAX_FRAME = 8 shl 20
         const val NTP_OFFSET = 2208988800L
         val MARK = ByteArray(12) { 0xA5.toByte() }
+        // 只在建流期间计时。用单调时钟，车机刚上电校时不能把截止时间推迟。
+        val deadlines = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "airplay-setup").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
+            setKeepAliveTime(30, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+        }
     }
 
     @Volatile
@@ -94,6 +106,10 @@ class AirPlay(
 
     @Volatile
     private var session: Session? = null
+    // 尚未完成握手的连接也属于当前监听器，停止后不能再接管投屏。
+    private val pending = HashSet<Socket>()
+    // UDP 线程可能在会话结束通知之后退出。按音轨实例登记，避免旧线程误关复用同一编号的新音轨。
+    private val audioOwners = arrayOfNulls<Session.AudioStream>(8)
 
     /** 昼夜是手机一连上事件通道就要知道的，先记着。 */
     @Volatile
@@ -104,32 +120,60 @@ class AirPlay(
 
     val port: Int get() = server?.localPort ?: 0
 
+    /** 是否有手机已经连上投屏端口（正在握手或已建立会话）。 */
+    val active: Boolean
+        @Synchronized get() = session != null || pending.isNotEmpty()
+
     /** 手机每次连上都要重新配对。车机这头有一半的大数运算和手机无关，趁手机还没来先算好，手机来了直接用。 */
     fun prepare() {
         if (ready.get() == null) ready.compareAndSet(null, Srp(random(16), random(32)))
     }
 
     /** 开始监听。[port] 给 0 由系统挑。返回实际的端口。 */
+    @Synchronized
     fun start(port: Int = 7000, address: InetAddress? = null): Int {
+        server?.let { return it.localPort }
         val s = ServerSocket(port, 2, address)
         server = s
         Thread({ accept(s) }, "airplay").start()
         return s.localPort
     }
 
+    @Synchronized
     fun stop() {
         val s = server ?: return
         server = null
         quiet { s.close() }
-        session?.end("已停止")
+        disconnect("已停止")
     }
 
     /** 一次只有一个会话。过了握手的才算数：新的过了握手，旧的让位；没过握手的连接碰不到正在用的会话。 */
     @Synchronized
-    private fun current(x: Session) {
-        val old = session
+    private fun current(x: Session, c: Socket) {
+        if (!pending.remove(c)) throw IOException("监听已停止")
+        retire("手机重新连接")
         session = x
-        old?.end("手机重新连接")
+        x.awaitScreen()
+        host.onSession(c.inetAddress.hostAddress ?: "")
+    }
+
+    private fun retire(reason: String) {
+        val old = session ?: return
+        old.end(reason)
+        // 另一条线程可能正在收尾。新会话的开始通知一定排在旧会话的结束通知之后。
+        finished(old, reason)
+    }
+
+    @Synchronized
+    private fun finished(x: Session, reason: String) {
+        if (session !== x) return
+        // 与 openAudio 串行化：确保会话结束后旧线程不会再调用 host.onAudioOpen，避免残留 Audio.played 音频焦点。
+        synchronized(audioOwners) {
+            session = null
+            // 若 UDP 线程还在退出，由这里认领剩余关闭通知。它晚到的 finish() 不会再次关闭或碰到新音轨。
+            for (a in audioOwners) if (a != null && a.belongsTo(x)) a.releaseOutput()
+        }
+        host.onSessionEnd(reason)
     }
 
     private fun accept(s: ServerSocket) {
@@ -139,15 +183,25 @@ class AirPlay(
             } catch (e: Exception) {
                 break
             }
-            val x = Session(c)
+            synchronized(this) {
+                if (server !== s) {
+                    quiet { c.close() }
+                    return
+                }
+                pending.add(c)
+            }
             Thread({
+                var x: Session? = null
                 try {
+                    x = Session(c)
                     x.run()
                 } catch (e: Exception) {
-                    x.end("控制线程异常：${e.message ?: e.javaClass.simpleName}")
+                    x?.end("控制线程异常：${e.message ?: e.javaClass.simpleName}")
+                } finally {
+                    quiet { c.close() }
+                    synchronized(this) { pending.remove(c) }
                 }
-                synchronized(this) { if (session === x) session = null }
-                if (server != null) prepare()               // 给下一次连接
+                if (server === s) prepare()               // 给下一次连接
             }, "airplay-control").start()
         }
     }
@@ -162,9 +216,12 @@ class AirPlay(
     // ---------------------------------------------------------------- 发给手机
     // 这几个都只是把东西放进队列，由会话自己的线程去加密、发送：主线程可以直接调。
 
-    /** 结束当前的会话。监听还开着。 */
+    /** 用户取消、切换或断开时，已接入但还没过握手的连接也作废。保留监听供下一次使用。 */
+    @Synchronized
     fun disconnect(reason: String) {
-        session?.end(reason)
+        for (c in pending) quiet { c.close() }
+        pending.clear()
+        retire(reason)
     }
 
     fun nightMode(on: Boolean) {
@@ -215,15 +272,13 @@ class AirPlay(
     /** 通知手机在 CarPlay 画面打开指定界面（例如 "mobilephone:" 拨号页）。没在投屏返回 false。 */
     fun requestUi(url: String? = null): Boolean {
         val s = session ?: return false
-        s.command("requestUI", if (url.isNullOrEmpty()) null else mapOf("url" to url))
-        return true
+        return s.command("requestUI", if (url.isNullOrEmpty()) null else mapOf("url" to url))
     }
 
     /** Siri 键按下（[down]）或松开。没在投屏返回 false。 */
     fun siri(down: Boolean): Boolean {
         val s = session ?: return false
-        s.command("requestSiri", mapOf("siriAction" to if (down) 2 else 3))
-        return true
+        return s.command("requestSiri", mapOf("siriAction" to if (down) 2 else 3))
     }
 
     /** 让手机重发一个关键帧（解码卡住时）。 */
@@ -258,6 +313,7 @@ class AirPlay(
 
         @Volatile
         private var ended = false
+        private var setupDeadline: ScheduledFuture<*>? = null
         private val closers = ArrayList<java.io.Closeable>()
 
         @Volatile
@@ -279,10 +335,10 @@ class AirPlay(
             try {
                 control.tcpNoDelay = true
                 control.keepAlive = true
-                control.soTimeout = 15000          // 握手要在 15 秒内走完；过了握手就不限了
+                control.soTimeout = 15000          // 握手期间的读超时
                 serve(control.getInputStream())
             } catch (e: java.net.SocketTimeoutException) {
-                reason = "握手超时"
+                reason = if (shared == null) "握手超时" else "手机建流超时"
             } catch (e: IOException) {
                 reason = e.message ?: "连接出错"
             } catch (e: Plist.Bad) {
@@ -294,10 +350,25 @@ class AirPlay(
             frames?.closeRead()
         }
 
-        fun end(reason: String) {
+        // RECORD 可能早于画面 SETUP。即使控制通道不断收到保活消息，也不能一直等下去。
+        @Synchronized
+        fun awaitScreen() {
+            if (!ended) setupDeadline = deadlines.schedule(
+                { end("手机建流超时", setupOnly = true) }, setupTimeoutMs, TimeUnit.MILLISECONDS,
+            )
+        }
+
+        @Synchronized
+        private fun cancelDeadline() {
+            setupDeadline?.cancel(false)
+            setupDeadline = null
+        }
+
+        fun end(reason: String, setupOnly: Boolean = false) {
             synchronized(this) {
-                if (ended) return
+                if (ended || (setupOnly && setupDeadline == null)) return
                 ended = true
+                cancelDeadline()
             }
             quiet { control.shutdownOutput() }
             quiet { control.close() }
@@ -314,7 +385,7 @@ class AirPlay(
             }
             synchronized(audio) { for (a in audio) a?.close() }
             outbox?.close()
-            // 避免主线程调 disconnect() 或 post() 时，若发送线程正阻塞在写半开连接上，closeWrite() 拿锁卡死主线程
+            // 发送线程可能正在写半开连接，不能在主线程等 closeWrite() 的锁。
             val f1 = frames
             val f2 = eventFrames
             if (f1 != null || f2 != null) {
@@ -326,7 +397,7 @@ class AirPlay(
                     start()
                 }
             }
-            if (shared != null) host.onSessionEnd(reason)
+            if (shared != null) finished(this, reason)
         }
 
         private fun <T : java.io.Closeable> own(c: T): T {
@@ -402,6 +473,7 @@ class AirPlay(
         }
 
         private fun handle(method: String, path: String, protocol: String, cseq: String?, body: ByteArray) {
+            if (ended || (shared != null && session !== this)) throw IOException("会话已结束")
             fun ok(type: String? = null, data: ByteArray? = null) = reply(protocol, cseq, "200 OK", type, data)
             when {
                 path.endsWith("/pair-setup") -> ok(TLV, pairing.setup(body))
@@ -412,9 +484,9 @@ class AirPlay(
                         // 这一条回完，后面两个方向都加密。密钥的名字是从手机那头看的：它「写」的我们来读
                         shared = s
                         frames = Frames(s, "Control-Salt", "Control-Write-Encryption-Key", "Control-Read-Encryption-Key")
+                        // 从握手完成起由独立的建流计时器接管，不能用每次读都会重置的超时。
                         control.soTimeout = 0
-                        current(this)
-                        host.onSession(peer.hostAddress ?: "")
+                        current(this, control)
                     }
                 }
                 path.endsWith("/info") -> {
@@ -422,7 +494,8 @@ class AirPlay(
                     ok(PLIST, Info.build(display, id))
                 }
                 // 下面这些都要用握手换出来的密钥
-                shared == null && (method == "SETUP" || path.endsWith("/auth-setup")) -> throw IOException("手机没过握手就发了 $method")
+                shared == null && (method == "SETUP" || method == "RECORD" || path.endsWith("/command") ||
+                    path.endsWith("/auth-setup")) -> throw IOException("手机没过握手就发了 $method")
                 path.endsWith("/auth-setup") -> {
                     val r = authSetup(body)
                     if (r == null) reply(protocol, cseq, "400 Bad Request", null, null) else ok(OCTETS, r)
@@ -576,10 +649,14 @@ class AirPlay(
             }
         }
 
-        fun command(type: String, params: Map<String, Any?>?) {
+        fun command(type: String, params: Map<String, Any?>?): Boolean {
+            val box = outbox ?: return false
+            if (ended) return false
             val p = linkedMapOf<String, Any?>("type" to type)
             if (params != null) p["params"] = params
-            post(Plist.encode(p))
+            if (box.command(Plist.encode(p))) return true
+            if (!ended) end("事件通道堵住了")
+            return false
         }
 
         fun hidPair(uid: String, down: ByteArray, up: ByteArray): Boolean {
@@ -587,12 +664,6 @@ class AirPlay(
             if (ended) return false
             fun body(report: ByteArray) = Plist.encode(linkedMapOf("type" to "hidSendReport", "uuid" to uid, "hidReport" to report))
             return box.commandPair(body(down), body(up), tap = uid == Info.TOUCH)
-        }
-
-        private fun post(body: ByteArray) {
-            val box = outbox ?: return
-            // 队列满了说明手机很久没有收事件通道上的东西：这个会话已经没法用了
-            if (!box.command(body)) end("事件通道堵住了")
         }
 
         fun touch(report: ByteArray) {
@@ -708,7 +779,7 @@ class AirPlay(
 
         // ------------------------------------------------------------ 音频
 
-        private val audio = arrayOfNulls<AudioStream>(8)
+        private val audio = arrayOfNulls<AudioStream>(audioOwners.size)
 
         private fun truthy(v: Any?) = v == true || (v is Long && v != 0L)
 
@@ -730,7 +801,15 @@ class AirPlay(
                 a = AudioStream(id, type, audioType, conn, clock, if (wanted && port in 1..65535) port else 0)
                 audio[id] = a
             }
-            if (ended || !host.onAudioOpen(a.id, type, audioType, format, a.input, (s["framesPerPacket"] as? Long)?.toInt() ?: 0)) {
+            val opened = synchronized(audioOwners) {
+                if (ended || session !== this) false
+                else if (!host.onAudioOpen(a.id, type, audioType, format, a.input, (s["framesPerPacket"] as? Long)?.toInt() ?: 0)) false
+                else {
+                    audioOwners[a.id] = a
+                    true
+                }
+            }
+            if (!opened) {
                 a.close()
                 synchronized(audio) { audio[a.id] = null }
                 return null
@@ -773,7 +852,10 @@ class AirPlay(
          * 最后 8 字节是这一包的 nonce；头的第 4 到 11 字节当附加数据。验不过的包单独丢掉。
          * 麦克风反过来用同样的格式发到手机给的端口。
          */
-        private inner class AudioStream(val id: Int, val type: Int, val audioType: String, val conn: Long, val clock: Int, micPort: Int) {
+        inner class AudioStream(val id: Int, val type: Int, val audioType: String, val conn: Long, val clock: Int, micPort: Int) {
+            fun belongsTo(s: Session): Boolean = this@Session === s
+            // 断线线程要等最后一次写入结束，各音轨之间仍可并行收包。
+            private val delivery = Any()
             private val music = Info.isMusic(type, audioType)
             val data = DatagramSocket().apply {
                 // 热点短暂停顿后可能一次涌入多包，给接收线程留出解码、写音轨的时间。
@@ -810,9 +892,7 @@ class AirPlay(
             fun run() {
                 val ctx = Crypto.aeadNew(streamKey(conn, "DataStream-Output-Encryption-Key"))
                 if (ctx == 0L) {
-                    close()
-                    if (session === this@Session) host.onAudioClose(id)
-                    synchronized(audio) { if (audio[id] === this) audio[id] = null }
+                    finish()
                     return
                 }
                 val buf = ByteArray(AudioPackets.PACKET_BYTES)
@@ -820,7 +900,9 @@ class AirPlay(
                 val nonce = ByteArray(12)
                 val aad = ByteArray(8)
                 val packets = AudioPackets(music) { bytes, length ->
-                    if (!ended && !data.isClosed && session === this@Session) host.onAudio(id, bytes, 12, length)
+                    synchronized(delivery) {
+                        if (!ended && !data.isClosed && session === this@Session) host.onAudio(id, bytes, 12, length)
+                    }
                 }
                 var timeout = 0
                 try {
@@ -852,14 +934,26 @@ class AirPlay(
                     if (!ended && !data.isClosed) host.log("音频接收中断（$type $audioType）：$e")
                 } finally {
                     Crypto.aeadFree(ctx)
-                    close()
-                    // 若已被新会话接管，旧会话的 Audio.end() 已清理完槽位，不能再按 id 误关新会话的新音轨
-                    if (session === this@Session) host.onAudioClose(id)
-                    synchronized(audio) { if (audio[id] === this) audio[id] = null }
+                    finish()
                     if (packets.recovered > 0 || packets.missed > 0) {
                         host.log("音频（$type $audioType）重排恢复 ${packets.recovered} 包，缺 ${packets.missed} 包")
                     }
                 }
+            }
+
+            fun releaseOutput() {
+                synchronized(audioOwners) {
+                    if (audioOwners[id] === this) {
+                        audioOwners[id] = null
+                        synchronized(delivery) { host.onAudioClose(id) }
+                    }
+                }
+            }
+
+            private fun finish() {
+                close()
+                releaseOutput()
+                synchronized(audio) { if (audio[id] === this) audio[id] = null }
             }
 
             fun close() {
@@ -921,6 +1015,7 @@ class AirPlay(
             try {
                 // 连上后 15 秒内必须收到首包，防止半开连接永久挂死；收到首包后收紧到 5 秒心跳保活
                 Crypto.recvLimit(fd, 15)
+                cancelDeadline() // 画面连接已接通，后续由首包超时和心跳接管
                 val front = ByteBuffer.allocateDirect(128)
                 val head = ByteArray(128)
                 val nonce = ByteArray(12)
@@ -938,7 +1033,7 @@ class AirPlay(
                     val size = (head[0].toInt() and 0xff) or (head[1].toInt() and 0xff shl 8) or (head[2].toInt() and 0xff shl 16) or (head[3].toInt() and 0xff shl 24)
                     if (size < 0 || size > MAX_FRAME) throw IOException("画面帧太大")
                     if (size > body.capacity()) body = ByteBuffer.allocateDirect(maxOf(size, body.capacity() * 2))
-                    if (!full(Crypto.recvFully(fd, body, 0, size))) break
+                    if (!full(Crypto.recvFully(fd, body, 0, size)) || ended || session !== this) break
                     when (head[4].toInt()) {
                         0 -> {
                             Frames.counter(nonce, count++)
@@ -948,6 +1043,7 @@ class AirPlay(
                             if (kind < 0) throw IOException("画面数据不成形")
                             body.limit(n)
                             body.position(0)
+                            if (ended || session !== this) break
                             host.onVideoFrame(body, kind > 0)
                             body.clear()
                         }
@@ -957,6 +1053,7 @@ class AirPlay(
                             body.get(b)
                             val at = indexOf(b, AVCC, size)
                             val sets = (if (at >= 0) parameterSets(b, at + 4, size) else parameterSets(b, 0, size)) ?: throw IOException("解码参数不成形")
+                            if (ended || session !== this) break
                             host.onVideoConfig(sets)
                         }
                     }
@@ -985,8 +1082,9 @@ class AirPlay(
             val c = acceptPeer(listener)
             c.tcpNoDelay = true
             val f = Frames(shared!!, salt, "DataStream-Output-Encryption-Key", null)
-            host.onTunnelOpen()
             try {
+                if (ended || session !== this) return
+                host.onTunnelOpen()
                 val input = c.getInputStream()
                 var buf = ByteArray(4096)
                 var len = 0
@@ -1005,6 +1103,7 @@ class AirPlay(
                         if (size < 32 || size > (1 shl 20)) throw IOException("隧道里的包不成形")
                         if (len - p < size) break
                         if (buf[p + 16] == 'c'.code.toByte() && buf[p + 17] == 'o'.code.toByte() && buf[p + 18] == 'm'.code.toByte() && buf[p + 19] == 'm'.code.toByte()) {
+                            if (ended || session !== this) return
                             host.onTunnel(buf, p + 32, size - 32)
                         }
                         p += size
@@ -1159,7 +1258,7 @@ internal class Outbox(private val size: Int = 64) {
     /** 放一条命令。队列满了返回 false。 */
     @Synchronized
     fun command(body: ByteArray): Boolean {
-        if (closed) return true
+        if (closed) return false
         if (count >= size) return false
         bodies[(head + count++) % capacity] = body
         (this as Object).notify()

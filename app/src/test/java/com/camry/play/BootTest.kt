@@ -69,6 +69,43 @@ class BootTest {
         app.packageManager.queryBroadcastReceivers(Intent(action).setPackage(app.packageName), 0).map { it.activityInfo.name }
 
     @Test
+    fun cancellingAutoStartAlsoCancelsQueuedOpenAndHomeRetry() {
+        try {
+            Boot().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+            Prefs[Prefs.AUTO_START] = 0
+            ShadowLooper.idleMainLooper(Boot.AFTER_HOME_MS, TimeUnit.MILLISECONDS)
+            assertNull(shadowOf(app).nextStartedActivity)
+            assertFalse(returns("MM_07_02_01"))
+        } finally {
+            Prefs[Prefs.AUTO_START] = 1
+            FlowPage.release()
+        }
+    }
+
+    @Test
+    fun simultaneousHomeProbesOnlyLaunchOnce() {
+        after(500)
+        val both = java.util.concurrent.CyclicBarrier(2)
+        Boot.showing = { both.await(3, TimeUnit.SECONDS); true }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            List(2) { pool.submit { Boot.look(app, 0) } }.forEach { it.get(5, TimeUnit.SECONDS) }
+            assertEquals(MainActivity::class.java.name, shadowOf(app).nextStartedActivity?.component?.className)
+            assertNull(shadowOf(app).nextStartedActivity)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun homeProbeRechecksForegroundAfterSlowLookup() {
+        after(500)
+        Boot.showing = { Video.front = true; true }
+        Boot.look(app, 0)
+        assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test
     fun startupTimingStopsAtFirstDisplayedFrame() {
         Logs.clear()
         Startup.begin()

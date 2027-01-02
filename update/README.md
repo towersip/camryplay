@@ -16,7 +16,7 @@
 ### 限流与容灾设计
 - 正式版（`stable`）默认请求 `api.github.com/repos/towersip/camryplay/releases/latest`；若车机 4G 共享出口 IP 遇到 GitHub API 60 次/小时限流（403）或异常，**自动回退**到无 API 限流的静态 Release 资产 `https://github.com/towersip/camryplay/releases/latest/download/latest.json`。
 - 测试版（`beta`）/ 内测版（`alpha`）自动匹配标记为 Pre-release 的版本。
-- 若车机无外网，可在 **「基础 → 软件更新 → 手机传包」** 中用手机连车机热点扫码传包升级。
+- 若车机无外网，可在 **「首页 → 软件更新 → 手机传包」** 中用手机连车机热点扫码传包升级。入口见[软件更新截图](../UI.md#诊断日志与交互弹窗)。
 
 ## 2. 启用 GitHub Actions 自动编译发布（只需配置一次）
 

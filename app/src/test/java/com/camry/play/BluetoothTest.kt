@@ -34,6 +34,7 @@ class BluetoothTest {
         var readsBeforeConnect = -1
         var client: IBinder? = null
         var phone = 0                       // 电话那一路连着的手机
+        var serialAddress = ""              // 有的车机版本可以查询串口对端
         var loaded = library                // 配对表读出来了没有
         var stale = false                   // 断开的手机还留着旧的电话编号，和连着的那台一样
         private val lines = ArrayList<Int>()
@@ -75,8 +76,9 @@ class BluetoothTest {
                     if (to != null) { dials++; dialed = to }
                     r.writeInt(if (to != null) 0 else -109)
                 }
-                135 -> { hangups++; open = false; r.writeInt(0) }
+                135 -> { hangups++; if (!asyncHangup) open = false; r.writeInt(0) }
                 134 -> { r.writeInt(0); r.writeInt(if (open) 1 else 0) }
+                140 -> { r.writeInt(0); string(r, serialAddress) }
                 157 -> when (data.readInt()) {
                     104 -> r.writeInt(if (data.readInt() == android) 2 else 1)
                     100 -> {
@@ -125,6 +127,7 @@ class BluetoothTest {
     private var dialed = 0                      // 车机把串口拨给了哪台
     private var hangups = 0                     // 断开过几次串口
     private var open = false                    // 上次留下的串口还连着
+    private var asyncHangup = false             // 模拟车机蓝牙异步断开：PORT_DISCONNECT 返回时端口还没完全关掉
     private val paged = ArrayList<Int>()        // 改设定招得车机去连的、不在场的手机
     private val calls = ArrayList<Int>()        // 叫车机去连过的手机
     private val cuts = ArrayList<Int>()         // 断开过哪些手机
@@ -184,8 +187,9 @@ class BluetoothTest {
         Prefs[Prefs.STAY_CUT] = 0
         Prefs.lastPhone = ""
         for (d in 4..5) Prefs.met("02:00:00:00:00:0$d", true)
-        for (f in arrayOf("dialing", "again", "wary", "registered", "wanted", "rebuilt", "redial", "cancelled", "expecting", "patient", "casting", "fragile")) field(f).setBoolean(null, false)
+        for (f in arrayOf("dialing", "again", "againAsked", "joinedPort", "wary", "registered", "wanted", "rebuilt", "redial", "cancelled", "expecting", "patient", "casting", "fragile")) field(f).setBoolean(null, false)
         field("dialedAt").setLong(null, Long.MIN_VALUE / 2)
+        field("serialAborted").setBoolean(null, false)
         field("cutAt").setLong(null, Long.MIN_VALUE / 2)
         field("near").setInt(null, 0)
         field("parted").setInt(null, 0)
@@ -831,6 +835,7 @@ class BluetoothTest {
         daemon!!.phoneUp(4)
         assertEquals(1, dials)
         daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
         settle(14_000)
         assertEquals(Session.CONNECTING, Session.state)
         hotspotTurns(started = true, up = true)
@@ -1621,5 +1626,314 @@ class BluetoothTest {
         assertEquals(null, result("guard 断开手机：补不上，不认识这一版蓝牙库\nok 早就登记了\n"))
         assertEquals("蓝牙库还没初始化", result("guard 补上了\nno 蓝牙库还没初始化\n"))
         assertTrue(result("guard 补上了\n")!!.startsWith("补登记的程序没有跑起来"))
+    }
+
+    /** 实车 11:52 回归：手机连上投屏但还没发 disableBluetooth 就断开了，rejoin 必须挂断残留串口，之后重试立刻生效。 */
+    @Test
+    fun rejoinHangsUpStaleSerialWhenCastEndsBeforeDisableBluetooth() {
+        daemon!!.phoneUp(4)
+        credentialsSent()
+        Bluetooth.joined()
+        settle()
+        assertEquals(0, field("port").getInt(null))
+        assertTrue(field("joinedPort").getBoolean(null))
+
+        // 手机在 disableBluetooth 之前就断开了投屏（没出首帧，没走 release）
+        Session.reach(2, 1000)
+        Session.fail("投屏连接断了", "手机断开了连接", 2000)
+        Bluetooth.rejoin()
+        settle()
+
+        assertEquals("必须把残留串口挂断", 1, hangups)
+        assertEquals(-1, field("port").getInt(null))
+        assertEquals("串口位必须还回去", 3, settings[4])
+        assertEquals(-1, undo)
+
+        // 用户点重试连接：必须立刻发起新一轮串口连接并切到 CONNECTING
+        press()
+        assertEquals(2, dials)
+        assertEquals(Session.CONNECTING, Session.state)
+    }
+
+    /** 防御兜底：即使串口还占着（同步断开或异步等 PORT_DOWN），用户主动点重试绝不能静默返回。 */
+    @Test
+    fun retryRecoversEvenIfSerialPortWasStillOpen() {
+        daemon!!.phoneUp(4)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        Session.fail("投屏连接断了", "手机断开了连接", 1000)
+        assertEquals(0, field("port").getInt(null))
+
+        // 场景 A：PORT_DISCONNECT 立即断开
+        press()
+        assertEquals(1, hangups)
+        assertEquals(2, dials)
+        assertEquals(Session.CONNECTING, Session.state)
+
+        // 场景 B：PORT_DISCONNECT 异步生效（PORT_STATUS 仍返回 CONNECTED），等 PORT_DOWN 后保留用户发起语义重拨
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        open = true
+        asyncHangup = true
+        try {
+            Prefs[Prefs.AUTO_CONNECT] = 0
+            Session.fail("投屏连接断了", "手机断开了连接", 2000)
+            press()
+            assertEquals(2, hangups)
+            assertTrue(field("again").getBoolean(null))
+            assertTrue(field("againAsked").getBoolean(null))
+            assertEquals(Session.CONNECTING, Session.state)
+            open = false
+            daemon!!.tell(0x1f7, 0, 0)
+            assertEquals("收到 PORT_DOWN 后立刻自动重拨", 3, dials)
+        } finally {
+            asyncHangup = false
+        }
+    }
+
+    @Test
+    fun cancelDuringPortDownWaitDoesNotRedial() {
+        daemon!!.phoneUp(4)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        open = true
+        asyncHangup = true
+        Prefs[Prefs.AUTO_CONNECT] = 0
+        Session.fail("投屏连接断了", "断线", 1000)
+        press()
+        assertTrue(field("again").getBoolean(null))
+        assertEquals(Session.CONNECTING, Session.state)
+        Link.cancel()
+        settle()
+        open = false
+        daemon!!.tell(0x1f7, 0, 0)
+        settle(21_000)
+        assertEquals("取消后不能因旧串口断开再次拨号", 1, dials)
+        assertEquals(Session.IDLE, Session.state)
+        assertFalse(field("againAsked").getBoolean(null))
+        assertFalse(field("dialing").getBoolean(null))
+    }
+
+    @Test
+    fun lateSerialAfterCancelIsRejectedUntilNextDial() {
+        Prefs[Prefs.AUTO_CONNECT] = 0
+        daemon!!.phoneUp(4)
+        press()
+        assertEquals(1, dials)
+        Link.cancel()
+        settle()
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        settle(21_000)
+        assertEquals(Session.IDLE, Session.state)
+        assertEquals(-1, field("port").getInt(null))
+        assertEquals(-1, undo)
+        assertEquals("", Prefs.lastPhone)
+        press()
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals(2, dials)
+        assertEquals(0, field("port").getInt(null))
+    }
+
+    @Test
+    fun explicitChoiceSurvivesHotspotReady() {
+        hotspot(started = false, up = false)
+        press("02:00:00:00:00:05")
+        daemon!!.phoneUp(4)
+        assertEquals(0, dials)
+        assertEquals(5, field("calling").getInt(null))
+        hotspotTurns(started = true, up = true)
+        assertEquals("热点就绪不能抢拨设备 $dialed", 0, dials)
+        daemon!!.phoneUp(5)
+        assertEquals(5, dialed)
+    }
+
+    @Test
+    fun oldSerialCannotTakeOverBeforeOrAfterNewPhoneArrives() {
+        daemon!!.phoneUp(4)
+        assertEquals(1, dials)
+        press("02:00:00:00:00:05")
+        assertEquals(5, field("calling").getInt(null))
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals(-1, field("port").getInt(null))
+        daemon!!.phoneUp(5)
+        assertEquals(5, dialed)
+        daemon!!.serialAddress = "02:00:00:00:00:04"
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals(-1, field("port").getInt(null))
+        assertEquals("", Prefs.lastPhone)
+        daemon!!.serialAddress = "02:00:00:00:00:05"
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals(0, field("port").getInt(null))
+        assertEquals(daemon!!.serialAddress, Prefs.lastPhone)
+    }
+
+    /** 实车 11:54 回归：旧手机还占着串口时切到另一台手机，必须先挂断旧串口，且新手机找不到时立即报失败而不是永久卡在连接中。 */
+    @Test
+    fun switchingPhoneHangsUpStaleSerialAndReportsMissingInsteadOfStickingConnecting() {
+        daemon!!.phoneUp(4)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        assertEquals(0, field("port").getInt(null))
+
+        press("02:00:00:00:00:05")
+        assertEquals("切手机前必须先挂断旧手机串口", 1, hangups)
+        assertEquals(-1, field("port").getInt(null))
+        assertEquals("4 号借串口时拿走了 5 号的电话音乐位，page(5) 应走 CONNECT_PROFILE 加回并呼叫 5 号", listOf(5), paged)
+        assertEquals(3, settings[5])
+        assertEquals(Session.CONNECTING, Session.state)
+
+        // 5 号没找到：必须立刻进入 FAILED，不能因为旧 port 卡死在 CONNECTING
+        daemon!!.tell(0xcf, 5, -108, 0, 0, 0)
+        assertEquals(Session.FAILED, Session.state)
+        assertEquals(1, resumed)
+    }
+
+    /** 用户明确点了要连 5 号时，4 号先连上来不能抢拨；5 号通过别名槽位（35）连上来要正常识别并继续连接。 */
+    @Test
+    fun otherPhoneArrivingDoesNotHijackExplicitConnectAndAliasMatchesCalling() {
+        settings[35] = 3    // 与 5 号同地址（02:00:00:00:00:05）
+        press("02:00:00:00:00:05")
+        assertEquals(listOf(5), calls)
+        assertEquals(5, field("calling").getInt(null))
+
+        // 4 号先连上来，尽管 AUTO_CONNECT 开着，也不能抢走用户点的 5 号
+        daemon!!.phoneUp(4)
+        assertEquals("不能自动去拨别的手机", 0, dials)
+        assertEquals("仍在等 5 号", 5, field("calling").getInt(null))
+        assertEquals("paging 不能被 4 号清掉", 5, field("paging").getInt(null))
+
+        // 5 号从别名槽位 35 连上来：按地址匹配 calling，立刻拨号
+        daemon!!.phoneUp(35)
+        assertEquals(1, dials)
+        assertEquals(0, field("calling").getInt(null))
+        assertEquals(0, field("paging").getInt(null))
+    }
+
+    /** 实车 12:00 / 12:23 回归：无线投屏中直接切另一台手机，先停当前会话且不把旧手机蓝牙连回来，新手机直接走连接与报错反馈。 */
+    @Test
+    fun switchingPhoneWhileWirelesslyConnectedStopsCurrentSessionWithoutRejoiningOldPhone() {
+        casting(4)
+        Session.begin("phone4", 0)
+        for (i in 1..Session.STAGES) Session.stageDone(i * 100L)
+        assertEquals(Session.CONNECTED, Session.state)
+        val phone5 = Phone("小苹果的iPhone", "02:00:00:00:00:05", 0)
+        Link.phones.clear()
+        Link.phones.add(Phone("phone4", "02:00:00:00:00:04", 0))
+        Link.phones.add(phone5)
+
+        Link.connect(app, phone5)
+        // 模拟 AirPlay 收到 "切换手机" 后回调 Cast.onSessionEnd("切换手机") -> Bluetooth.rejoin(reconnect = false)
+        Bluetooth.rejoin(reconnect = false)
+        settle()
+
+        assertEquals("切手机不能去把旧手机 4 号蓝牙连回来，只通过 CONNECT_PROFILE 叫 5 号", listOf(5), paged)
+        assertTrue("不能再额外调用 DEVICE_CONNECT 去连旧手机 4 号", calls.isEmpty())
+        assertEquals(3, settings[5])
+        assertEquals(-1, Undo.of(app).noted(Undo.PARTED))
+        assertEquals("界面应立刻切到连接 5 号的进度", Session.CONNECTING, Session.state)
+
+        // 5 号没找到：界面能正常报失败，而不是停在旧手机的 CONNECTED 吞掉错误
+        daemon!!.tell(0xcf, 5, -108, 0, 0, 0)
+        assertEquals(Session.FAILED, Session.state)
+    }
+
+    /** 实车 12:43 回归：noShow 阻塞在 inside() 期间手机已经连上投屏，返回后绝不能再发「再叫它一次」或把 offered 改回非零。 */
+    @Test
+    fun noShowDoesNotSendDuplicateStartAfterPhoneJoinedDuringInsideCheck() {
+        daemon!!.phoneUp(4)
+        credentialsSent()
+        phoneAnswers()
+        val prevOutside = Bluetooth.outside
+        Bluetooth.outside = object : Bluetooth.Outside {
+            override fun service(): IBinder? = prevOutside.service()
+            override fun root(cmd: String): String? {
+                if (cmd == Hotspot.OCCUPIED) {
+                    // 模拟阻塞期间另一条线程（AirPlay）已完成握手并调了 Bluetooth.joined()
+                    Bluetooth.joined()
+                    return "命令没有成功"
+                }
+                return prevOutside.root(cmd)
+            }
+        }
+        try {
+            settle(3_000)
+            assertEquals("手机已经连上投屏，不能再记一次催促", 0, field("called").getInt(null))
+            assertEquals("不能把 joined() 清零的 offered 改回非零", 0L, Bluetooth.offered)
+            assertEquals(0, hangups)
+        } finally {
+            Bluetooth.outside = prevOutside
+        }
+    }
+
+    /** 蓝牙上的 iAP2 超时或重置时，即使蓝牙服务没发 PORT_DOWN，也必须立即挂断并释放 port，后续重试可用。 */
+    @Test
+    fun iap2OnClosedHangsUpPortAndFailsSessionInsteadOfLeakingPort() {
+        daemon!!.phoneUp(4)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        assertEquals(0, field("port").getInt(null))
+        // 不调用 phoneAnswers()：15 秒后 Iap2Link 超时触发 io.onClosed("手机没有回应")
+        settle(16_000)
+        assertEquals("必须主动挂断串口", 1, hangups)
+        assertEquals(-1, field("port").getInt(null))
+        assertEquals(3, settings[4])
+        assertEquals(-1, undo)
+        assertEquals(Session.FAILED, Session.state)
+        assertEquals("手机没有回应", Session.hint)
+
+        press()
+        assertEquals(2, dials)
+    }
+
+    /** 点连接一台已被原厂删除配对的手机：直接报错并刷新列表，不能错连到当前连着车机的另一台手机。 */
+    @Test
+    fun connectToRemovedPhoneReportsFailureInsteadOfDialingWrongPhone() {
+        Prefs[Prefs.AUTO_CONNECT] = 0
+        daemon!!.phoneUp(4)
+        assertEquals(0, dials)
+        press("AA:BB:CC:DD:EE:FF")
+        assertEquals("不能错拨 4 号", 0, dials)
+        assertEquals(Session.FAILED, Session.state)
+    }
+
+    /** 投屏被新会话替换（手机重新连接）：不重连旧手机蓝牙，也不挂断正在用的串口。 */
+    @Test
+    fun sessionReplacedDoesNotReconnectOldPhoneOrHangUpNewPort() {
+        casting(4)
+        daemon!!.phoneUp(5)
+        daemon!!.tell(0x1f6, 0, 0, 0)
+        phoneAnswers()
+        Bluetooth.sessionReplaced()
+        settle()
+        assertEquals("不重连旧手机 4 号", emptyList<Int>(), calls)
+        assertEquals("不挂断新串口", 0, field("port").getInt(null))
+        assertFalse(field("casting").getBoolean(null))
+    }
+
+    /** 首次连接的手机若已在热点里，单次 noShow 最多只执行一次热点占空检查，不重复起 root 进程。 */
+    @Test
+    fun noShowChecksInsideOnlyOnceForFreshPhoneAlreadyInHotspot() {
+        Prefs.met("02:00:00:00:00:04", false)
+        daemon!!.phoneUp(4)
+        credentialsSent()
+        phoneAnswers()
+        var occupiedChecks = 0
+        val prevOutside = Bluetooth.outside
+        Bluetooth.outside = object : Bluetooth.Outside {
+            override fun service(): IBinder? = prevOutside.service()
+            override fun root(cmd: String): String? {
+                if (cmd == Hotspot.OCCUPIED) {
+                    occupiedChecks++
+                    return null
+                }
+                return prevOutside.root(cmd)
+            }
+        }
+        try {
+            settle(3_000)
+            assertEquals("单次 noShow 不应重复调用 inside()", 1, occupiedChecks)
+            assertEquals(1, field("called").getInt(null))
+        } finally {
+            Bluetooth.outside = prevOutside
+        }
     }
 }

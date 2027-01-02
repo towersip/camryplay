@@ -46,13 +46,51 @@ class HotspotWifiTest {
     @Before
     fun clear() {
         Session.end()
-        for (n in arrayOf("up", "started", "asked", "stale", "dialing", "active", "quiet")) f(n).setBoolean(null, false)
+        for (n in arrayOf("up", "started", "starting", "asked", "stale", "dialing", "active", "quiet")) f(n).setBoolean(null, false)
         f("problem").set(null, "")
         f("reopened").setLong(null, -60_000L)
         Prefs.init(app)
     }
 
     /** 手机一直进不来：起来了也整个重起一遍。蓝牙那边马上就知道现在没有热点，不会抢着去连。 */
+    @Test
+    fun dhcpExitOnlyTearsDownItsOwnHotspotAndShare() {
+        Hotspot.start(app)
+        settle()
+        val file = java.io.File(app.cacheDir, "fake.sock")
+        val old = DhcpLink(file, {}, {})
+        val current = DhcpLink(file, {}, {})
+        f("link").set(null, current)
+        f("up").setBoolean(null, true)
+        Share.start(app, java.net.InetAddress.getLoopbackAddress(), 0)
+        var changes = 0
+        var seenState = ""
+        var seenDhcpState = ""
+        var seenProblem = ""
+        Hotspot.onChange = Runnable {
+            changes++
+            seenState = Hotspot.state
+            seenDhcpState = Hotspot.dhcpState
+            seenProblem = Hotspot.problem
+        }
+        try {
+            Hotspot.dhcpGone(old)
+            settle()
+            assertTrue(Hotspot.up && Share.running)
+            assertEquals(0, changes)
+            Hotspot.dhcpGone(current)
+            settle()
+            assertFalse(Hotspot.up || Share.running)
+            assertEquals(1, changes)
+            assertEquals("-已停", seenState)
+            assertEquals("-DHCP 程序退出了", seenDhcpState)
+            assertTrue(seenProblem.isNotEmpty())
+        } finally {
+            Share.stop()
+            Hotspot.onChange = null
+        }
+    }
+
     @Test
     fun rebuildsAHotspotThatIsUp() {
         shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_DISABLED)
@@ -288,5 +326,24 @@ class HotspotWifiTest {
             Hotspot.chip = chip
             Session.end()
         }
+    }
+
+    /** 预热超时或系统 Wi-Fi 静默卡住时（up=false, started=true, problem=""），用户点重试仍必须重新拉起 Wi-Fi 和热点。 */
+    @Test
+    fun retryRestartsHotspotWhenPrewarmStalledWithoutProblem() {
+        shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_DISABLED)
+        Hotspot.start(app)
+        settle()
+        // 模拟 prewarm 结束后系统 Wi-Fi 又掉回关闭且没发广播：up=false, started=true, problem=""
+        shadowOf(wifi).setWifiState(WifiManager.WIFI_STATE_DISABLED)
+        f("up").setBoolean(null, false)
+        f("started").setBoolean(null, true)
+        f("starting").setBoolean(null, false)
+        f("problem").set(null, "")
+
+        Hotspot.retry(false)
+        settle()
+        assertTrue("retry(false) 必须重新打开系统 Wi-Fi", wifi.isWifiEnabled)
+        assertTrue("retry(false) 必须重新进入准备流程", Hotspot.started)
     }
 }

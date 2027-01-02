@@ -78,6 +78,48 @@ class CallKeyTest {
     }
 
     @Test
+    fun closedEventChannelDoesNotSwallowVoiceAndDialKeys() {
+        val (air, queue) = attachMockSession()
+        queue.close()
+        assertFalse(air.requestUi("mobilephone:"))
+        assertFalse(air.siri(true))
+    }
+
+    @Test
+    fun delayedPreviousCannotCrossSessionEnd() {
+        Prefs[Prefs.DOUBLE_PAUSE] = 1
+        Cast.mediaKey(0)
+        Cast.onSessionEnd("断线")
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+        val (_, box) = attachMockSession()
+        main.idleFor(java.time.Duration.ofMillis(450))
+        val sentinel = byteArrayOf(42)
+        assertTrue(box.command(sentinel))
+        assertTrue("旧会话按键不能发给新手机", box.take(ByteArray(12)) === sentinel)
+    }
+
+    @Test
+    fun delayedPreviousCannotCrossFastReconnect() {
+        Prefs[Prefs.DOUBLE_PAUSE] = 1
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            Cast.mediaKey(0)
+            // 模拟手机重新连接：onSessionEnd 与 onSession 连续发生，主线程尚未执行 onSessionEnd 清理时 live 已为真
+            Cast.onSessionEnd("手机重新连接")
+            Cast.onSession("192.168.50.2")
+            val (_, box) = attachMockSession()
+            main.idleFor(java.time.Duration.ofMillis(450))
+            val sentinel = byteArrayOf(42)
+            assertTrue(box.command(sentinel))
+            assertTrue("快速重连后旧会话延迟切歌不能发给新手机", box.take(ByteArray(12)) === sentinel)
+        } finally {
+            Cast.onSessionEnd("测试结束")
+            main.idle()
+        }
+    }
+
+    @Test
     fun idlePhoneKeySwitchesFromSettingsBackToProjection() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val a = controller.get()

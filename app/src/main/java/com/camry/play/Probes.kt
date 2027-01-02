@@ -24,6 +24,7 @@ object Probes {
         Probe("昼夜") { Car.nightText() },
         Probe("仪表服务") { Car.meterState },
         Probe("仪表显示") { Meter.state },
+        Probe("指南针") { Car.compassText() },
         Probe("音源") { Car.sourceState },
         Probe("方控") { Car.keyState },
     )
